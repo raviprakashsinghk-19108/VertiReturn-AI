@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { and, count, desc, eq, isNotNull, lte, or } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  adminAgentSettings,
   auditLogs,
   deliveryProofs,
   expiryLogs,
@@ -13,6 +14,7 @@ import {
   videos,
 } from './schema.ts';
 import type {
+  AdminAgentSettings,
   AgentCheckReport,
   AuthAuditLog,
   AuthUser,
@@ -143,8 +145,12 @@ function mapProofRow(row: typeof deliveryProofs.$inferSelect): DeliveryProof {
     deliveryUserId: row.deliveryUserId,
     productName: row.productName,
     photoDataUrl: row.photoDataUrl,
+    photo2DataUrl: row.photo2DataUrl || undefined,
+    deliveryVideoId: row.deliveryVideoId || undefined,
+    deliveryVideoUrl: row.deliveryVideoUrl || undefined,
     deliveryAgentName: row.deliveryAgentName,
     notes: row.notes,
+    aiDeliveryStatus: row.aiDeliveryStatus || undefined,
     deliveredAt: row.deliveredAt.toISOString(),
     expiresAt: row.expiresAt.toISOString(),
   };
@@ -1099,8 +1105,12 @@ export async function createDeliveryProofRecord(proof: Omit<DeliveryProof, 'deli
         deliveryUserId: proof.deliveryUserId,
         productName: proof.productName,
         photoDataUrl: proof.photoDataUrl,
+        photo2DataUrl: proof.photo2DataUrl || null,
+        deliveryVideoId: proof.deliveryVideoId || null,
+        deliveryVideoUrl: proof.deliveryVideoUrl || null,
         deliveryAgentName: proof.deliveryAgentName,
         notes: proof.notes,
+        aiDeliveryStatus: proof.aiDeliveryStatus || null,
         deliveredAt: proof.deliveredAt,
         expiresAt: proof.expiresAt,
       })
@@ -1369,6 +1379,84 @@ export async function updateReturnResolution(
     return updated ? mapReturnRow(updated) : null;
   } catch (error) {
     wrapDbError('updateReturnResolution', error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ADMIN AI ACCESS AGENT SETTINGS
+// ---------------------------------------------------------------------------
+export async function getAdminAgentSettings(): Promise<AdminAgentSettings> {
+  try {
+    const [existing] = await db
+      .select()
+      .from(adminAgentSettings)
+      .where(eq(adminAgentSettings.id, 'default'))
+      .limit(1);
+    if (existing) {
+      return {
+        autoApproveEnabled: existing.autoApproveEnabled,
+        updatedBy: existing.updatedBy,
+        updatedAt: existing.updatedAt.toISOString(),
+      };
+    }
+    const [created] = await db
+      .insert(adminAgentSettings)
+      .values({
+        id: 'default',
+        autoApproveEnabled: true,
+        updatedBy: 'system',
+        updatedAt: new Date(),
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (created) {
+      return {
+        autoApproveEnabled: created.autoApproveEnabled,
+        updatedBy: created.updatedBy,
+        updatedAt: created.updatedAt.toISOString(),
+      };
+    }
+    const [retry] = await db
+      .select()
+      .from(adminAgentSettings)
+      .where(eq(adminAgentSettings.id, 'default'))
+      .limit(1);
+    return {
+      autoApproveEnabled: retry ? retry.autoApproveEnabled : true,
+      updatedBy: retry ? retry.updatedBy : 'system',
+      updatedAt: retry ? retry.updatedAt.toISOString() : new Date().toISOString(),
+    };
+  } catch (error) {
+    wrapDbError('getAdminAgentSettings', error);
+  }
+}
+
+export async function updateAdminAgentSettings(
+  autoApproveEnabled: boolean,
+  updatedBy: string,
+): Promise<AdminAgentSettings> {
+  try {
+    const now = new Date();
+    const [row] = await db
+      .insert(adminAgentSettings)
+      .values({
+        id: 'default',
+        autoApproveEnabled,
+        updatedBy,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: adminAgentSettings.id,
+        set: { autoApproveEnabled, updatedBy, updatedAt: now },
+      })
+      .returning();
+    return {
+      autoApproveEnabled: row.autoApproveEnabled,
+      updatedBy: row.updatedBy,
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  } catch (error) {
+    wrapDbError('updateAdminAgentSettings', error);
   }
 }
 

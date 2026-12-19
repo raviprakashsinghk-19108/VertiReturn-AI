@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Upload, CheckCircle2, Clock } from 'lucide-react';
+import { Camera, Upload, CheckCircle2, Clock, Video } from 'lucide-react';
 import type { AuthUser, DeliveryProof } from '../types.ts';
 import { formatDateTime, formatTimeRemaining, compressImageFileToDataUrl } from '../utils/format.ts';
 
@@ -26,12 +26,20 @@ export function DeliveryPanel({
   const [email, setEmail] = useState('');
   const [productName, setProductName] = useState('');
   const [notes, setNotes] = useState('');
-  const [photoDataUrl, setPhotoDataUrl] = useState('');
+
+  // Mandatory delivery media: 2 photos + 1 product video
+  const [photo1DataUrl, setPhoto1DataUrl] = useState('');
+  const [photo2DataUrl, setPhoto2DataUrl] = useState('');
+  const [deliveryVideoId, setDeliveryVideoId] = useState('');
+  const [deliveryVideoUrl, setDeliveryVideoUrl] = useState('');
+  const [deliveryVideoName, setDeliveryVideoName] = useState('');
+  const [videoUploading, setVideoUploading] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraTarget, setCameraTarget] = useState<1 | 2>(1);
   const [cameraError, setCameraError] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
@@ -64,24 +72,27 @@ export function DeliveryPanel({
     setCameraActive(false);
   };
 
-  const startCamera = async () => {
+  const startCamera = async (target: 1 | 2) => {
     setCameraError('');
+    setCameraTarget(target);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
-      streamRef.current = stream;
+      if (!streamRef.current) {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+        streamRef.current = stream;
+      }
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+        videoRef.current.srcObject = streamRef.current;
         await videoRef.current.play();
       }
       setCameraActive(true);
     } catch (err) {
       setCameraError(
         err instanceof Error
-          ? `Camera unavailable: ${err.message}. Upload a photo instead.`
-          : 'Camera permission denied. Upload a photo instead.',
+          ? `Camera unavailable: ${err.message}. Upload photos instead.`
+          : 'Camera permission denied. Upload photos instead.',
       );
     }
   };
@@ -96,20 +107,30 @@ export function DeliveryPanel({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    setPhotoDataUrl(canvas.toDataURL('image/jpeg', 0.72));
+    const captured = canvas.toDataURL('image/jpeg', 0.72);
+    if (cameraTarget === 1) {
+      setPhoto1DataUrl(captured);
+    } else {
+      setPhoto2DataUrl(captured);
+    }
     stopCamera();
   };
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoUpload = async (slot: 1 | 2, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setError('');
     if (!file.type.startsWith('image/')) {
       setError('Please upload a JPG, PNG, or WebP image.');
       return;
     }
     try {
       const compressed = await compressImageFileToDataUrl(file, 640, 0.72);
-      setPhotoDataUrl(compressed);
+      if (slot === 1) {
+        setPhoto1DataUrl(compressed);
+      } else {
+        setPhoto2DataUrl(compressed);
+      }
       stopCamera();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read image.');
@@ -117,12 +138,56 @@ export function DeliveryPanel({
     e.target.value = '';
   };
 
+  const handleVideoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    const validTypes = ['video/mp4', 'video/webm', 'video/quicktime'];
+    if (!validTypes.includes(file.type)) {
+      setError('Please upload an MP4, WebM, or MOV product video.');
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError('Video file must be 15 MB or smaller.');
+      return;
+    }
+
+    setVideoUploading(true);
+    try {
+      const resp = await fetch('/api/uploads/video', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': file.type,
+        },
+        body: file,
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Video upload failed.');
+      }
+      setDeliveryVideoId(data.videoId);
+      setDeliveryVideoUrl(data.videoUrl);
+      setDeliveryVideoName(file.name);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Video upload failed.');
+    } finally {
+      setVideoUploading(false);
+    }
+    e.target.value = '';
+  };
+
+  const hasPhoto1 = Boolean(photo1DataUrl);
+  const hasPhoto2 = Boolean(photo2DataUrl);
+  const hasVideo = Boolean(deliveryVideoId);
+  const allMediaReady = hasPhoto1 && hasPhoto2 && hasVideo;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSuccessMsg('');
-    if (!photoDataUrl) {
-      setError('Please capture or upload a delivery handover photo.');
+    if (!hasPhoto1 || !hasPhoto2 || !hasVideo) {
+      setError('Both delivery photos (Photo 1 & Photo 2) and 1 product video are mandatory before submitting.');
       return;
     }
     if (!sellerId) {
@@ -146,7 +211,9 @@ export function DeliveryPanel({
           phoneNumber,
           email,
           productName,
-          photoDataUrl,
+          photoDataUrl: photo1DataUrl,
+          photo2DataUrl,
+          deliveryVideoId,
           notes,
         }),
       });
@@ -156,8 +223,12 @@ export function DeliveryPanel({
       }
       onProofCreated(data);
       const sellerName = sellers.find((s) => s.id === sellerId)?.name || 'seller';
+      const aiLabel =
+        data.aiDeliveryStatus?.status === 'NEEDS_ATTENTION'
+          ? 'AI flagged proof as Needs Attention'
+          : 'AI marked as Delivered Successfully';
       setSuccessMsg(
-        `Proof sent directly to both ${sellerName} (Seller) and ${data.customerName} (Customer) dashboards for Order ${data.orderId}. Auto-deletes after 7 days.`,
+        `${aiLabel}. Both photos and product video sent to ${sellerName} (Seller) and ${data.customerName} (Customer) dashboards for Order ${data.orderId}. Auto-deletes after 7 days.`,
       );
       setOrderId('');
       setCustomerId('');
@@ -166,7 +237,11 @@ export function DeliveryPanel({
       setEmail('');
       setProductName('');
       setNotes('');
-      setPhotoDataUrl('');
+      setPhoto1DataUrl('');
+      setPhoto2DataUrl('');
+      setDeliveryVideoId('');
+      setDeliveryVideoUrl('');
+      setDeliveryVideoName('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send delivery proof.');
     } finally {
@@ -183,7 +258,7 @@ export function DeliveryPanel({
           Delivery Partner Handover Portal
         </h1>
         <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-          Signed in as <span className="font-medium text-[#0F172A]">{user.name}</span>. Every delivery photo with Order ID, Customer Name, Phone, Email, and Product Name goes directly to both the Seller&apos;s and Customer&apos;s dashboards and auto-deletes after 7 days.
+          Signed in as <span className="font-medium text-[#0F172A]">{user.name}</span>. Every delivery handover requires <span className="font-medium text-[#0F172A]">2 photos and 1 product video</span> with Order ID, Customer Name, Phone, Email, and Product Name. Proof goes directly to both Seller and Customer dashboards and auto-deletes after 7 days.
         </p>
       </div>
 
@@ -296,6 +371,22 @@ export function DeliveryPanel({
               </div>
             </div>
 
+            {/* Mandatory Media Checklist */}
+            <div className="rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] px-4 py-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+              {[
+                { ok: hasPhoto1, label: 'Photo 1 (Front/Seal)' },
+                { ok: hasPhoto2, label: 'Photo 2 (Back/Condition)' },
+                { ok: hasVideo, label: '1 Product Video' },
+              ].map((item) => (
+                <span key={item.label} className="inline-flex items-center gap-1.5">
+                  <CheckCircle2 className={`h-3.5 w-3.5 ${item.ok ? 'text-[#15803D]' : 'text-[#CBD5E1]'}`} />
+                  <span className={item.ok ? 'text-[#0F172A] font-medium' : 'text-[#64748B]'}>
+                    {item.label}
+                  </span>
+                </span>
+              ))}
+            </div>
+
             {error && <p className="text-xs text-[#B91C1C]">{error}</p>}
             {successMsg && (
               <div className="flex items-start gap-2 text-xs text-[#15803D] bg-[#F0FDF4] rounded-lg px-3 py-2.5">
@@ -311,88 +402,172 @@ export function DeliveryPanel({
               </span>
               <button
                 type="submit"
-                disabled={submitting}
-                className="rounded-lg bg-[#0F172A] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1E293B] disabled:opacity-50 cursor-pointer"
+                disabled={submitting || videoUploading || !allMediaReady}
+                className="rounded-lg bg-[#0F172A] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1E293B] disabled:opacity-45 cursor-pointer"
               >
-                {submitting ? 'Sending Proof...' : 'Send to Customer & Seller'}
+                {submitting
+                  ? 'Sending Proof...'
+                  : allMediaReady
+                    ? 'Send to Customer & Seller'
+                    : 'Upload 2 Photos & 1 Video First'}
               </button>
             </div>
           </form>
 
-          <div className="lg:col-span-5 rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#E2E8F0]">
-              <h2 className="text-sm font-semibold text-[#0F172A]">Delivery Proof Photo</h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                Captured at doorstep and stored on the seller&apos;s dashboard for 7 days.
-              </p>
-            </div>
-
-            <div className="relative aspect-[4/3] bg-[#0F172A] flex items-center justify-center overflow-hidden">
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                className={`h-full w-full object-cover ${cameraActive && !photoDataUrl ? 'block' : 'hidden'}`}
-              />
-              {photoDataUrl && (
-                <img
-                  src={photoDataUrl}
-                  alt="Delivery handover proof"
-                  className="h-full w-full object-cover"
-                />
-              )}
-              {!cameraActive && !photoDataUrl && (
-                <div className="text-center px-6">
-                  <Camera className="h-9 w-9 text-[#64748B] mx-auto mb-2 stroke-[1.5]" />
-                  <p className="text-xs text-[#94A3B8]">Open camera or upload delivery photo</p>
-                </div>
-              )}
-            </div>
-            <canvas ref={canvasRef} className="hidden" />
-
-            <div className="p-4 flex flex-wrap gap-2 bg-[#F8FAFC] border-t border-[#E2E8F0]">
-              {!cameraActive ? (
-                <button
-                  type="button"
-                  onClick={startCamera}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1E293B] cursor-pointer"
-                >
-                  <Camera className="h-3.5 w-3.5" />
-                  Open Camera
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={capturePhoto}
-                    className="rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs font-medium text-white cursor-pointer"
-                  >
-                    Capture Photo
-                  </button>
+          {/* Right Column: Mandatory 2 Photos + 1 Video */}
+          <div className="lg:col-span-5 space-y-5">
+            {cameraActive && (
+              <div className="rounded-xl border border-[#0F172A] bg-white overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[#E2E8F0] flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#0F172A]">
+                    Capturing Photo {cameraTarget} ({cameraTarget === 1 ? 'Front / Seal' : 'Back / Condition'})
+                  </span>
                   <button
                     type="button"
                     onClick={stopCamera}
-                    className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#334155] cursor-pointer"
+                    className="text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer"
                   >
                     Cancel
                   </button>
-                </>
-              )}
-              <label className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] cursor-pointer">
-                <Upload className="h-3.5 w-3.5" />
-                Upload Photo
-                <input type="file" accept="image/*" onChange={handleUpload} className="hidden" />
-              </label>
-              {photoDataUrl && (
-                <button
-                  type="button"
-                  onClick={() => setPhotoDataUrl('')}
-                  className="text-xs text-[#64748B] hover:text-[#0F172A] px-2 cursor-pointer"
-                >
-                  Clear
-                </button>
-              )}
-              {cameraError && <p className="w-full text-xs text-[#B91C1C] mt-1">{cameraError}</p>}
+                </div>
+                <div className="relative aspect-[4/3] bg-[#0F172A]">
+                  <video ref={videoRef} playsInline muted className="h-full w-full object-cover" />
+                </div>
+                <div className="p-3 bg-[#F8FAFC] border-t border-[#E2E8F0]">
+                  <button
+                    type="button"
+                    onClick={capturePhoto}
+                    className="w-full rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1E293B] cursor-pointer"
+                  >
+                    Capture Photo {cameraTarget}
+                  </button>
+                </div>
+              </div>
+            )}
+            <canvas ref={canvasRef} className="hidden" />
+
+            {/* Photo 1 & Photo 2 */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">Mandatory Delivery Photos (2)</h2>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    Capture or upload front/seal and back/condition views.
+                  </p>
+                </div>
+                <span className={`text-xs font-semibold ${hasPhoto1 && hasPhoto2 ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                  {(hasPhoto1 ? 1 : 0) + (hasPhoto2 ? 1 : 0)}/2
+                </span>
+              </div>
+
+              <div className="p-4 grid grid-cols-2 gap-3">
+                {[
+                  { slot: 1 as const, title: 'Photo 1 · Front / Seal', url: photo1DataUrl, clear: () => setPhoto1DataUrl('') },
+                  { slot: 2 as const, title: 'Photo 2 · Back / Side', url: photo2DataUrl, clear: () => setPhoto2DataUrl('') },
+                ].map((item) => (
+                  <div key={item.slot} className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[#334155]">{item.title}</span>
+                      {item.url && (
+                        <button
+                          type="button"
+                          onClick={item.clear}
+                          className="text-[11px] text-[#64748B] hover:text-[#B91C1C] cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="aspect-[4/3] rounded-lg border border-[#E2E8F0] bg-[#0F172A] flex items-center justify-center overflow-hidden">
+                      {item.url ? (
+                        <img src={item.url} alt={item.title} className="h-full w-full object-cover" />
+                      ) : (
+                        <Camera className="h-6 w-6 text-[#64748B] stroke-[1.5]" />
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => startCamera(item.slot)}
+                        className="inline-flex items-center justify-center gap-1 rounded-md bg-[#0F172A] px-2 py-1.5 text-[11px] font-medium text-white hover:bg-[#1E293B] cursor-pointer"
+                      >
+                        <Camera className="h-3 w-3" />
+                        Cam
+                      </button>
+                      <label className="inline-flex items-center justify-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2 py-1.5 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] cursor-pointer">
+                        <Upload className="h-3 w-3" />
+                        Upload
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handlePhotoUpload(item.slot, e)}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {cameraError && <p className="px-4 pb-3 text-xs text-[#B91C1C]">{cameraError}</p>}
+            </div>
+
+            {/* Mandatory Product Video */}
+            <div className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">Mandatory Product Video (1)</h2>
+                  <p className="text-xs text-[#64748B] mt-0.5">MP4, WebM, or MOV · max 15 MB</p>
+                </div>
+                <span className={`text-xs font-semibold ${hasVideo ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                  {hasVideo ? '1/1' : '0/1'}
+                </span>
+              </div>
+
+              <div className="p-4 space-y-3">
+                <label className="block rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-4 text-center hover:border-[#0F172A] cursor-pointer transition-colors">
+                  <Video className="h-5 w-5 text-[#475569] mx-auto mb-1.5" />
+                  <span className="block text-xs font-medium text-[#0F172A]">
+                    {videoUploading
+                      ? 'Uploading product video...'
+                      : deliveryVideoName
+                        ? 'Replace Delivery Video'
+                        : 'Upload Delivery Product Video'}
+                  </span>
+                  <span className="block text-[11px] text-[#64748B] mt-0.5 truncate">
+                    {deliveryVideoName || 'Show all sides & handover condition'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="video/mp4,video/webm,video/quicktime"
+                    onChange={handleVideoUpload}
+                    disabled={videoUploading}
+                    className="hidden"
+                  />
+                </label>
+
+                {deliveryVideoUrl && (
+                  <div className="space-y-1.5">
+                    <video
+                      src={deliveryVideoUrl}
+                      controls
+                      className="w-full aspect-video rounded-lg bg-[#0F172A] border border-[#E2E8F0]"
+                    />
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeliveryVideoId('');
+                          setDeliveryVideoUrl('');
+                          setDeliveryVideoName('');
+                        }}
+                        className="text-[11px] text-[#64748B] hover:text-[#B91C1C] cursor-pointer"
+                      >
+                        Remove video
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -408,12 +583,13 @@ export function DeliveryPanel({
           <table className="w-full text-left text-sm">
             <thead>
               <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-xs font-medium text-[#64748B]">
-                <th className="px-5 py-3">Photo</th>
+                <th className="px-5 py-3">Photos &amp; Video</th>
                 <th className="px-5 py-3">Order / Customer ID</th>
                 <th className="px-5 py-3">Customer</th>
                 <th className="px-5 py-3">Phone / Email</th>
                 <th className="px-5 py-3">Product</th>
                 <th className="px-5 py-3">Seller</th>
+                <th className="px-5 py-3">AI Status</th>
                 <th className="px-5 py-3">Delivered</th>
                 <th className="px-5 py-3 text-right">Auto-Delete In</th>
               </tr>
@@ -421,14 +597,35 @@ export function DeliveryPanel({
             <tbody className="divide-y divide-[#F1F5F9]">
               {deliveryProofs.map((proof) => {
                 const rem = formatTimeRemaining(proof.expiresAt, nowMs);
+                const needsAttention = proof.aiDeliveryStatus?.status === 'NEEDS_ATTENTION';
                 return (
                   <tr key={proof.id} className="hover:bg-[#F8FAFC]">
                     <td className="px-5 py-3">
-                      <img
-                        src={proof.photoDataUrl}
-                        alt={proof.productName}
-                        className="h-10 w-14 rounded-md object-cover border border-[#E2E8F0]"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <img
+                          src={proof.photoDataUrl}
+                          alt={`${proof.productName} photo 1`}
+                          className="h-10 w-12 rounded-md object-cover border border-[#E2E8F0]"
+                        />
+                        {proof.photo2DataUrl && (
+                          <img
+                            src={proof.photo2DataUrl}
+                            alt={`${proof.productName} photo 2`}
+                            className="h-10 w-12 rounded-md object-cover border border-[#E2E8F0]"
+                          />
+                        )}
+                        {proof.deliveryVideoUrl && (
+                          <a
+                            href={proof.deliveryVideoUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:bg-[#E2E8F0]"
+                            title="Open delivery product video"
+                          >
+                            <Video className="h-4 w-4" />
+                          </a>
+                        )}
+                      </div>
                     </td>
                     <td className="px-5 py-3 font-mono text-xs tabular-nums">
                       <div className="text-[#0F172A] font-medium">{proof.orderId}</div>
@@ -441,6 +638,9 @@ export function DeliveryPanel({
                     </td>
                     <td className="px-5 py-3 text-xs font-medium text-[#0F172A]">{proof.productName}</td>
                     <td className="px-5 py-3 text-xs text-[#475569]">{proof.sellerName || getSellerName(proof.sellerId)}</td>
+                    <td className={`px-5 py-3 text-xs font-medium whitespace-nowrap ${needsAttention ? 'text-[#B45309]' : 'text-[#15803D]'}`}>
+                      {needsAttention ? 'Needs Attention' : 'Delivered Successfully'}
+                    </td>
                     <td className="px-5 py-3 text-xs text-[#64748B] font-mono tabular-nums whitespace-nowrap">
                       {formatDateTime(proof.deliveredAt)}
                     </td>
@@ -452,7 +652,7 @@ export function DeliveryPanel({
               })}
               {deliveryProofs.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-5 py-8 text-center text-xs text-[#64748B]">
+                  <td colSpan={9} className="px-5 py-8 text-center text-xs text-[#64748B]">
                     No delivery proofs submitted yet.
                   </td>
                 </tr>

@@ -43,9 +43,23 @@ export interface AuthAuditLog {
   targetEmail: string;
   actorUserId: string;
   actorEmail: string;
-  action: 'admin_claimed' | 'user_registered' | 'verified' | 'rejected' | 'suspended' | 'authorization_updated';
+  action:
+    | 'admin_claimed'
+    | 'user_registered'
+    | 'verified'
+    | 'rejected'
+    | 'suspended'
+    | 'authorization_updated'
+    | 'ai_agent_verified'
+    | 'ai_agent_flagged';
   details: string;
   createdAt: string;
+}
+
+export interface AdminAgentSettings {
+  autoApproveEnabled: boolean;
+  updatedBy: string;
+  updatedAt: string;
 }
 
 export interface Seller {
@@ -78,6 +92,17 @@ export interface CustomerOrder {
   deliveredAt: string;
 }
 
+export interface DeliveryAiVerification {
+  status: 'DELIVERED_SUCCESSFULLY' | 'NEEDS_ATTENTION';
+  verified: boolean;
+  detectedObject: string;
+  conditionSummary: string;
+  markedBy: 'AI Delivery Agent';
+  confidence: number;
+  modelUsed: string;
+  verifiedAt: string;
+}
+
 export interface DeliveryProof {
   id: string;
   orderId: string;
@@ -92,8 +117,12 @@ export interface DeliveryProof {
   deliveryUserId: string;
   productName: string;
   photoDataUrl: string;
+  photo2DataUrl?: string;
+  deliveryVideoId?: string;
+  deliveryVideoUrl?: string;
   deliveryAgentName: string;
   notes: string;
+  aiDeliveryStatus?: DeliveryAiVerification;
   deliveredAt: string;
   expiresAt: string; // Exactly deliveredAt + 7 days
 }
@@ -274,6 +303,7 @@ export interface AppBootstrapState {
   expiryLogs: VaultExpiryLog[];
   adminUsers?: AuthUser[];
   auditLogs?: AuthAuditLog[];
+  adminAgentSettings?: AdminAgentSettings;
   serverTime: string;
   geminiConfigured: boolean;
   liveModel: string;

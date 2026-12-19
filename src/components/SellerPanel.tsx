@@ -528,9 +528,26 @@ export function SellerPanel({
                   key={proof.id}
                   className="rounded-xl border border-[#E2E8F0] bg-white overflow-hidden flex flex-col"
                 >
-                  <div className="aspect-[4/3] bg-[#F1F5F9]">
-                    <img src={proof.photoDataUrl} alt={proof.productName} className="h-full w-full object-cover" />
+                  <div className={`grid gap-0.5 bg-[#E2E8F0] ${proof.photo2DataUrl ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                    <div className="aspect-[4/3] bg-[#F1F5F9]">
+                      <img src={proof.photoDataUrl} alt={`${proof.productName} photo 1`} className="h-full w-full object-cover" />
+                    </div>
+                    {proof.photo2DataUrl && (
+                      <div className="aspect-[4/3] bg-[#F1F5F9]">
+                        <img src={proof.photo2DataUrl} alt={`${proof.productName} photo 2`} className="h-full w-full object-cover" />
+                      </div>
+                    )}
                   </div>
+                  {proof.deliveryVideoUrl && (
+                    <a
+                      href={proof.deliveryVideoUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="block border-b border-[#E2E8F0] bg-[#F8FAFC] px-4 py-1.5 text-[11px] font-medium text-[#0F172A] hover:bg-[#F1F5F9] text-center"
+                    >
+                      Watch Delivery Video ↗
+                    </a>
+                  )}
                   <div className="p-4 flex-1 flex flex-col justify-between gap-3">
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
@@ -541,6 +558,28 @@ export function SellerPanel({
                       <p className="text-xs font-medium text-[#334155] truncate">{proof.customerName}</p>
                       <p className="text-[11px] font-mono text-[#64748B] truncate">{proof.phoneNumber}</p>
                       <p className="text-[11px] text-[#64748B] truncate">{proof.email}</p>
+                      <div className="pt-1.5 flex items-start gap-1.5 text-[11px]">
+                        {proof.aiDeliveryStatus?.status === 'NEEDS_ATTENTION' ? (
+                          <>
+                            <AlertTriangle className="h-3.5 w-3.5 text-[#B45309] shrink-0 mt-0.5" />
+                            <span className="text-[#B45309] font-medium">
+                              AI: Needs Attention
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <CheckCircle2 className="h-3.5 w-3.5 text-[#15803D] shrink-0 mt-0.5" />
+                            <span className="text-[#15803D] font-medium">
+                              Delivered Successfully
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      {proof.aiDeliveryStatus?.conditionSummary && (
+                        <p className="text-[11px] text-[#64748B] leading-snug line-clamp-2">
+                          {proof.aiDeliveryStatus.conditionSummary}
+                        </p>
+                      )}
                     </div>
                     <div className="space-y-1.5 pt-2 border-t border-[#F1F5F9]">
                       <div className="flex items-center justify-between text-xs font-mono tabular-nums">
@@ -584,11 +623,12 @@ export function SellerPanel({
                 <thead>
                   <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-xs font-medium text-[#64748B]">
                     <th className="px-5 py-3">Bill / Order ID</th>
-                    <th className="px-5 py-3">Customer Name</th>
+                    <th className="px-5 py-3">Customer</th>
                     <th className="px-5 py-3">Phone / Email</th>
                     <th className="px-5 py-3">Product Name</th>
-                    <th className="px-5 py-3">Source</th>
-                    <th className="px-5 py-3">Photo Proof</th>
+                    <th className="px-5 py-3">Delivery Status (AI)</th>
+                    <th className="px-5 py-3">Return Request ID</th>
+                    <th className="px-5 py-3">Proof</th>
                     <th className="px-5 py-3 text-right">Date</th>
                   </tr>
                 </thead>
@@ -600,19 +640,76 @@ export function SellerPanel({
                         (p.orderId.toLowerCase() === order.orderId.toLowerCase() &&
                           p.email.toLowerCase() === order.email.toLowerCase()),
                     );
+                    const matchedReturn = returnRequests.find(
+                      (r) =>
+                        (r.matchedBillId && r.matchedBillId === order.billId) ||
+                        (r.orderId.toLowerCase() === order.orderId.toLowerCase() &&
+                          r.email.toLowerCase() === order.email.toLowerCase()),
+                    );
+                    const aiNeedsAttention = proof?.aiDeliveryStatus?.status === 'NEEDS_ATTENTION';
                     return (
                       <tr key={order.id} className="hover:bg-[#F8FAFC]">
                         <td className="px-5 py-3 font-mono text-xs tabular-nums">
                           <div className="text-[#0F172A] font-medium">{order.orderId}</div>
                           <div className="text-[#64748B]">{order.billId}</div>
                         </td>
-                        <td className="px-5 py-3 text-xs font-medium text-[#0F172A]">{order.customerName}</td>
+                        <td className="px-5 py-3 text-xs font-medium text-[#0F172A]">
+                          <div>{order.customerName}</div>
+                          <div className="text-[11px] font-normal capitalize text-[#64748B]">
+                            via {order.listedBy}
+                          </div>
+                        </td>
                         <td className="px-5 py-3 text-xs font-mono">
                           <div className="text-[#0F172A]">{order.phoneNumber}</div>
                           <div className="text-[#64748B] font-sans">{order.email}</div>
                         </td>
                         <td className="px-5 py-3 text-xs font-medium text-[#0F172A]">{order.productName}</td>
-                        <td className="px-5 py-3 text-xs capitalize text-[#475569]">{order.listedBy}</td>
+                        <td className="px-5 py-3 text-xs">
+                          {proof ? (
+                            <div className="space-y-0.5">
+                              {aiNeedsAttention ? (
+                                <span className="inline-flex items-center gap-1 font-medium text-[#B45309]">
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                  Needs Attention
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                  Delivered Successfully
+                                </span>
+                              )}
+                              {proof.aiDeliveryStatus?.conditionSummary && (
+                                <p className="text-[11px] text-[#64748B] max-w-[200px] truncate" title={proof.aiDeliveryStatus.conditionSummary}>
+                                  {proof.aiDeliveryStatus.conditionSummary}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[#94A3B8]">Awaiting Delivery</span>
+                          )}
+                        </td>
+                        <td className="px-5 py-3 text-xs">
+                          {matchedReturn ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReturnFilter('all');
+                                setSelectedReturnId(matchedReturn.id);
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="text-left cursor-pointer group"
+                            >
+                              <div className="font-mono font-medium text-[#0F172A] group-hover:underline">
+                                {matchedReturn.id}
+                              </div>
+                              <div className={`text-[11px] font-medium ${getStatusLabel(matchedReturn.status).tone}`}>
+                                {getStatusLabel(matchedReturn.status).text}
+                              </div>
+                            </button>
+                          ) : (
+                            <span className="text-[#94A3B8]">—</span>
+                          )}
+                        </td>
                         <td className="px-5 py-3">
                           {proof ? (
                             <img

@@ -403,7 +403,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                         ? 'Enter the server-configured Admin passcode to continue.'
                         : 'Sign in with your administrator email and password.'
                     : mode === 'register'
-                      ? 'Accounts start pending verification — authorization is granted after Admin approval.'
+                      ? 'New accounts are reviewed by the Admin AI Access Agent and granted role-scoped access once verified.'
                       : role === 'customer'
                         ? 'Your phone number and email act as your primary key for seller matching.'
                         : role === 'seller'

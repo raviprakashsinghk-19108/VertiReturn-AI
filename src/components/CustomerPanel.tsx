@@ -10,6 +10,11 @@ import {
   Pause,
   Play,
   Lock,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+  Send,
 } from 'lucide-react';
 import type {
   AuthUser,
@@ -28,6 +33,65 @@ import {
   getStatusLabel,
   compressImageFileToDataUrl,
 } from '../utils/format.ts';
+import { getFreshFirebaseIdToken } from '../lib/firebase.ts';
+
+type LiveVoiceStatus = 'idle' | 'connecting' | 'connected' | 'fallback_tts' | 'error';
+
+interface LiveTranscriptEntry {
+  id: string;
+  role: 'agent' | 'user';
+  text: string;
+  streaming?: boolean;
+}
+
+function pcm24kBase64ToFloat32(base64: string): Float32Array {
+  const binary = window.atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) {
+    float32[i] = int16[i] / 32768;
+  }
+  return float32;
+}
+
+function downsampleTo16k(input: Float32Array, inputSampleRate: number): Float32Array {
+  if (inputSampleRate === 16000) return input;
+  const ratio = inputSampleRate / 16000;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += input[j];
+      count++;
+    }
+    result[i] = count > 0 ? sum / count : input[start] || 0;
+  }
+  return result;
+}
+
+function float32ToPcm16Base64(float32: Float32Array): string {
+  const buffer = new ArrayBuffer(float32.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < float32.length; i++) {
+    const sample = Math.max(-1, Math.min(1, float32[i]));
+    view.setInt16(i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary);
+}
 
 interface CustomerPanelProps {
   user: AuthUser;
@@ -168,6 +232,30 @@ export function CustomerPanel({
   const [liveDetections, setLiveDetections] = useState<LiveDetectionBox[]>([]);
   const [scanCount, setScanCount] = useState(0);
 
+  // Live AI Voice / TTS / Responding (/api/live-cam WebSocket + browser TTS fallback)
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveVideoIntervalRef = useRef<number | null>(null);
+  const liveVoiceActiveRef = useRef<boolean>(false);
+  const outputAudioCtxRef = useRef<AudioContext | null>(null);
+  const outputGainRef = useRef<GainNode | null>(null);
+  const nextPlayTimeRef = useRef<number>(0);
+  const activeAudioSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const voiceMutedRef = useRef<boolean>(false);
+  const lastTtsSignatureRef = useRef<string>('');
+  const lastTtsAtRef = useRef<number>(0);
+  const voiceStatusRef = useRef<LiveVoiceStatus>('idle');
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  const [voiceStatus, setVoiceStatus] = useState<LiveVoiceStatus>('idle');
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [micActive, setMicActive] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
+  const [transcript, setTranscript] = useState<LiveTranscriptEntry[]>([]);
+  const [askInput, setAskInput] = useState('');
+
   // Locked Live Camera Verification Snapshot + Agent 1/2 Results
   const [liveCamPhotoDataUrl, setLiveCamPhotoDataUrl] = useState<string>('');
   const [liveCamVerified, setLiveCamVerified] = useState(false);
@@ -226,6 +314,418 @@ export function CustomerPanel({
     return canvas.toDataURL('image/jpeg', quality);
   };
 
+  voiceMutedRef.current = voiceMuted;
+  voiceStatusRef.current = voiceStatus;
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [transcript]);
+
+  const stopAllQueuedAudio = () => {
+    activeAudioSourcesRef.current.forEach((src) => {
+      try {
+        src.stop();
+      } catch {
+        // Already ended
+      }
+    });
+    activeAudioSourcesRef.current.clear();
+    if (outputAudioCtxRef.current) {
+      nextPlayTimeRef.current = outputAudioCtxRef.current.currentTime;
+    } else {
+      nextPlayTimeRef.current = 0;
+    }
+  };
+
+  const ensureOutputAudioContext = () => {
+    if (!outputAudioCtxRef.current || outputAudioCtxRef.current.state === 'closed') {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        ctx = new AudioCtx();
+      }
+      const gain = ctx.createGain();
+      gain.gain.value = voiceMutedRef.current ? 0 : 1;
+      gain.connect(ctx.destination);
+      outputAudioCtxRef.current = ctx;
+      outputGainRef.current = gain;
+      nextPlayTimeRef.current = ctx.currentTime;
+    }
+    if (outputAudioCtxRef.current.state === 'suspended') {
+      outputAudioCtxRef.current.resume().catch(() => undefined);
+    }
+    return outputAudioCtxRef.current;
+  };
+
+  const enqueuePcm24kAudio = (base64Pcm: string) => {
+    if (voiceMutedRef.current) return;
+    try {
+      const ctx = ensureOutputAudioContext();
+      const gain = outputGainRef.current;
+      if (!gain) return;
+      const float32 = pcm24kBase64ToFloat32(base64Pcm);
+      if (float32.length === 0) return;
+
+      const buffer = ctx.createBuffer(1, float32.length, 24000);
+      buffer.copyToChannel(float32 as Float32Array<ArrayBuffer>, 0);
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(gain);
+
+      const startAt = Math.max(ctx.currentTime + 0.02, nextPlayTimeRef.current);
+      source.start(startAt);
+      nextPlayTimeRef.current = startAt + buffer.duration;
+      activeAudioSourcesRef.current.add(source);
+      source.onended = () => {
+        activeAudioSourcesRef.current.delete(source);
+      };
+    } catch {
+      // Ignore individual corrupt chunk
+    }
+  };
+
+  const speakWithBrowserTts = (text: string, force = false) => {
+    if (voiceMutedRef.current || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return;
+    }
+    const clean = text.trim();
+    if (!clean) return;
+    const now = Date.now();
+    if (!force && now - lastTtsAtRef.current < 4500) return;
+    lastTtsAtRef.current = now;
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.rate = 1.03;
+      utterance.pitch = 1.0;
+      const voices = window.speechSynthesis.getVoices();
+      const preferred =
+        voices.find((v) => v.lang.toLowerCase().startsWith('en-in')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('hi-in')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en-'));
+      if (preferred) utterance.voice = preferred;
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      // SpeechSynthesis unavailable
+    }
+  };
+
+  const appendTranscriptDelta = (role: 'agent' | 'user', text: string) => {
+    const clean = text;
+    if (!clean) return;
+    setTranscript((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.role === role && last.streaming) {
+        return [
+          ...prev.slice(0, -1),
+          { ...last, text: `${last.text}${clean}`.replace(/\s{2,}/g, ' ') },
+        ];
+      }
+      return [
+        ...prev.slice(-24),
+        {
+          id: `${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role,
+          text: clean.trimStart(),
+          streaming: true,
+        },
+      ];
+    });
+  };
+
+  const finalizeStreamingTranscript = () => {
+    setTranscript((prev) =>
+      prev.map((item) => (item.streaming ? { ...item, streaming: false, text: item.text.trim() } : item)),
+    );
+  };
+
+  const stopMicCapture = () => {
+    if (micProcessorRef.current) {
+      try {
+        micProcessorRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      micProcessorRef.current.onaudioprocess = null;
+      micProcessorRef.current = null;
+    }
+    if (inputAudioCtxRef.current) {
+      inputAudioCtxRef.current.close().catch(() => undefined);
+      inputAudioCtxRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    setMicActive(false);
+  };
+
+  const toggleMicCapture = async () => {
+    if (micActive) {
+      stopMicCapture();
+      return;
+    }
+    if (voiceStatusRef.current !== 'connected' || !liveWsRef.current) {
+      setVoiceError('Live Voice AI is not connected yet. You can still type a question below.');
+      return;
+    }
+    setVoiceError('');
+    try {
+      const micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false,
+      });
+      micStreamRef.current = micStream;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ sampleRate: 16000 });
+      } catch {
+        ctx = new AudioCtx();
+      }
+      inputAudioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(micStream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      micProcessorRef.current = processor;
+
+      processor.onaudioprocess = (event) => {
+        const ws = liveWsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN || !liveVoiceActiveRef.current) return;
+        const inputData = event.inputBuffer.getChannelData(0);
+        const pcm16k = downsampleTo16k(inputData, ctx.sampleRate);
+        const base64 = float32ToPcm16Base64(pcm16k);
+        ws.send(JSON.stringify({ type: 'audio', data: base64 }));
+      };
+
+      // Route through a silent gain node so mic doesn't echo back through speakers
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      setMicActive(true);
+    } catch (err) {
+      stopMicCapture();
+      setVoiceError(
+        err instanceof Error
+          ? `Microphone permission denied: ${err.message}`
+          : 'Microphone access is required to speak to Live AI.',
+      );
+    }
+  };
+
+  const toggleVoiceMute = () => {
+    const nextMuted = !voiceMuted;
+    setVoiceMuted(nextMuted);
+    voiceMutedRef.current = nextMuted;
+    if (outputGainRef.current) {
+      outputGainRef.current.gain.value = nextMuted ? 0 : 1;
+    }
+    if (nextMuted) {
+      stopAllQueuedAudio();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+  };
+
+  const stopLiveVoiceSession = () => {
+    liveVoiceActiveRef.current = false;
+    if (liveVideoIntervalRef.current !== null) {
+      window.clearInterval(liveVideoIntervalRef.current);
+      liveVideoIntervalRef.current = null;
+    }
+    stopMicCapture();
+    stopAllQueuedAudio();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    if (liveWsRef.current) {
+      const ws = liveWsRef.current;
+      liveWsRef.current = null;
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      } catch {
+        // Ignore
+      }
+    }
+    if (outputAudioCtxRef.current && outputAudioCtxRef.current.state !== 'closed') {
+      outputAudioCtxRef.current.close().catch(() => undefined);
+      outputAudioCtxRef.current = null;
+      outputGainRef.current = null;
+    }
+    setVoiceStatus('idle');
+  };
+
+  const startLiveVoiceVideoStreamLoop = (ws: WebSocket) => {
+    if (liveVideoIntervalRef.current !== null) {
+      window.clearInterval(liveVideoIntervalRef.current);
+    }
+    const pushFrame = () => {
+      if (ws.readyState !== WebSocket.OPEN || !liveVoiceActiveRef.current) return;
+      const frameUrl = captureCurrentVideoFrame(0.55, 480);
+      if (!frameUrl) return;
+      const commaIdx = frameUrl.indexOf(',');
+      const base64Data = commaIdx >= 0 ? frameUrl.slice(commaIdx + 1) : frameUrl;
+      if (base64Data.length > 0 && base64Data.length < 380_000) {
+        ws.send(JSON.stringify({ type: 'video', data: base64Data }));
+      }
+    };
+    pushFrame();
+    // Gemini Live API recommends max 1 JPEG frame per second
+    liveVideoIntervalRef.current = window.setInterval(pushFrame, 1100);
+  };
+
+  const openLiveVoiceSession = async (proof: DeliveryProof | null, chosenDamageType: string) => {
+    stopLiveVoiceSession();
+    setVoiceError('');
+    if (!geminiConfigured) {
+      setVoiceStatus('fallback_tts');
+      return;
+    }
+    setVoiceStatus('connecting');
+    ensureOutputAudioContext();
+
+    try {
+      const freshToken = (await getFreshFirebaseIdToken()) || authToken;
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const params = new URLSearchParams({ token: freshToken });
+      if (proof?.productName) params.set('claimedProduct', proof.productName);
+      if (chosenDamageType) params.set('damageType', chosenDamageType);
+      const ws = new WebSocket(`${wsProto}//${window.location.host}/api/live-cam?${params.toString()}`);
+      liveWsRef.current = ws;
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'ready') {
+            liveVoiceActiveRef.current = true;
+            setVoiceStatus('connected');
+            setVoiceError('');
+            if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+              window.speechSynthesis.cancel();
+            }
+            startLiveVoiceVideoStreamLoop(ws);
+            // Push initial inspection prompt after video starts so AI speaks immediately
+            window.setTimeout(() => {
+              if (ws.readyState === WebSocket.OPEN && liveVoiceActiveRef.current) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'prompt',
+                    text: 'Inspect this live camera frame now. In 2 short sentences, tell me what object(s) you see, whether it matches my ordered product, and how much visible damage there is.',
+                  }),
+                );
+              }
+            }, 900);
+          } else if (msg.type === 'audio' && typeof msg.data === 'string') {
+            enqueuePcm24kAudio(msg.data);
+          } else if (msg.type === 'transcript' && typeof msg.text === 'string') {
+            appendTranscriptDelta(msg.role === 'user' ? 'user' : 'agent', msg.text);
+          } else if (msg.type === 'interrupted') {
+            stopAllQueuedAudio();
+            finalizeStreamingTranscript();
+          } else if (msg.type === 'turnComplete') {
+            finalizeStreamingTranscript();
+          } else if (msg.type === 'error') {
+            liveVoiceActiveRef.current = false;
+            setVoiceError(msg.message || 'Live voice session unavailable — switched to TTS voice alerts.');
+            setVoiceStatus('fallback_tts');
+          } else if (msg.type === 'closed') {
+            liveVoiceActiveRef.current = false;
+            finalizeStreamingTranscript();
+            if (streamRef.current) {
+              setVoiceStatus('fallback_tts');
+            } else {
+              setVoiceStatus('idle');
+            }
+          }
+        } catch {
+          // Ignore malformed WS messages
+        }
+      };
+
+      ws.onerror = () => {
+        liveVoiceActiveRef.current = false;
+        setVoiceError('Live Voice connection interrupted — switched to spoken TTS alerts.');
+        setVoiceStatus('fallback_tts');
+      };
+
+      ws.onclose = () => {
+        liveVoiceActiveRef.current = false;
+        if (liveVideoIntervalRef.current !== null) {
+          window.clearInterval(liveVideoIntervalRef.current);
+          liveVideoIntervalRef.current = null;
+        }
+        if (streamRef.current && voiceStatusRef.current === 'connecting') {
+          setVoiceStatus('fallback_tts');
+        }
+      };
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : 'Could not open Live Voice AI.');
+      setVoiceStatus('fallback_tts');
+    }
+  };
+
+  const handleSendLivePrompt = (rawText?: string) => {
+    const text = (rawText ?? askInput).trim();
+    if (!text) return;
+    if (!rawText) setAskInput('');
+    setTranscript((prev) => [
+      ...prev.slice(-24),
+      {
+        id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role: 'user',
+        text,
+        streaming: false,
+      },
+    ]);
+
+    const ws = liveWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN && liveVoiceActiveRef.current) {
+      // Send a fresh frame right before asking so response reflects current view
+      const frameUrl = captureCurrentVideoFrame(0.6, 480);
+      if (frameUrl) {
+        const commaIdx = frameUrl.indexOf(',');
+        const base64Data = commaIdx >= 0 ? frameUrl.slice(commaIdx + 1) : frameUrl;
+        if (base64Data.length > 0 && base64Data.length < 380_000) {
+          ws.send(JSON.stringify({ type: 'video', data: base64Data }));
+        }
+      }
+      ws.send(JSON.stringify({ type: 'prompt', text }));
+      return;
+    }
+
+    // Fallback TTS spoken reply from the latest live vision scan result
+    if (liveScanResult) {
+      const reply = liveScanResult.hasPhysicalDamage
+        ? `Abhi camera mein ${liveScanResult.detectedObject} dikh raha hai. ${liveScanResult.severity} damage dikh raha hai (${liveScanResult.damageLocation}): ${liveScanResult.damageSummary}`
+        : `Abhi camera mein ${liveScanResult.detectedObject} dikh raha hai, koi bahari physical damage visible nahi hai. Ye internal ya software issue ho sakta hai.`;
+      setTranscript((prev) => [
+        ...prev.slice(-24),
+        {
+          id: `agent-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: 'agent',
+          text: reply,
+          streaming: false,
+        },
+      ]);
+      speakWithBrowserTts(reply, true);
+    } else {
+      setVoiceError('Waiting for first live frame scan to finish.');
+    }
+  };
+
   const runSingleLiveScan = async () => {
     if (!liveScanEnabledRef.current || scanInFlightRef.current) return;
     const frame = captureCurrentVideoFrame(0.6, 480);
@@ -247,7 +747,7 @@ export function CustomerPanel({
           claimedProductName: selectedProofRef.current?.productName || '',
         }),
       });
-      const data = await resp.json();
+      const data = (await resp.json()) as LiveScanResult & { error?: string };
       if (!resp.ok) {
         throw new Error(data.error || 'Live scan failed.');
       }
@@ -256,6 +756,18 @@ export function CustomerPanel({
         setLiveDetections(Array.isArray(data.detections) ? data.detections : []);
         setScanCount((c) => c + 1);
         setDetectError('');
+
+        // Browser TTS fallback speaks concise prediction ONLY when Gemini Live audio isn't connected
+        if (!liveVoiceActiveRef.current && !voiceMutedRef.current) {
+          const sig = `${data.detectedObject}|${data.hasPhysicalDamage}|${data.severity}|${data.damageLocation}`;
+          if (sig !== lastTtsSignatureRef.current) {
+            lastTtsSignatureRef.current = sig;
+            const spoken = data.hasPhysicalDamage
+              ? `Detected ${data.detectedObject}. Visible ${data.severity} damage on ${data.damageLocation}. ${data.damageSummary}`
+              : `Detected ${data.detectedObject}. No external physical damage visible.`;
+            speakWithBrowserTts(spoken);
+          }
+        }
       }
     } catch (err) {
       if (liveScanEnabledRef.current) {
@@ -297,6 +809,7 @@ export function CustomerPanel({
 
   const stopCamera = () => {
     stopContinuousScan();
+    stopLiveVoiceSession();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -310,6 +823,7 @@ export function CustomerPanel({
   const startLiveCameraTest = async () => {
     setCameraError('');
     setDetectError('');
+    setVoiceError('');
     setLiveCamPhotoDataUrl('');
     setLiveCamVerified(false);
     setVisionResult(null);
@@ -317,6 +831,11 @@ export function CustomerPanel({
     setLiveDetections([]);
     setLiveScanResult(null);
     setScanCount(0);
+    setTranscript([]);
+    lastTtsSignatureRef.current = '';
+
+    // Initialize AudioContext inside the user click gesture so autoplay policy allows audio
+    ensureOutputAudioContext();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -330,7 +849,9 @@ export function CustomerPanel({
       }
       setCameraActive(true);
       startContinuousScan();
+      void openLiveVoiceSession(selectedProofRef.current, damageType || '');
     } catch (err) {
+      stopLiveVoiceSession();
       setCameraError(
         err instanceof Error
           ? `Camera access is mandatory for live detection test: ${err.message}`
@@ -528,6 +1049,9 @@ export function CustomerPanel({
       setLiveDetections([]);
       setLiveScanResult(null);
       setScanCount(0);
+      setTranscript([]);
+      setVoiceError('');
+      setAskInput('');
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Return submission failed.');
     } finally {
@@ -800,11 +1324,22 @@ export function CustomerPanel({
                     <span>{liveScanEnabled ? (liveScanningNow ? 'SCANNING' : 'TRACKING') : 'PAUSED'}</span>
                     <span>Objects: {liveDetections.length}</span>
                     <span>Scans: {scanCount}</span>
+                    <span className={voiceStatus === 'connected' ? 'text-[#86EFAC]' : 'text-[#FDE68A]'}>
+                      {voiceMuted
+                        ? 'VOICE MUTED'
+                        : voiceStatus === 'connected'
+                          ? 'LIVE VOICE ON'
+                          : voiceStatus === 'connecting'
+                            ? 'VOICE CONNECTING'
+                            : voiceStatus === 'fallback_tts'
+                              ? 'TTS VOICE ON'
+                              : 'VOICE STANDBY'}
+                    </span>
                   </div>
                   <span className={liveScanResult?.hasPhysicalDamage ? 'text-[#FCA5A5]' : 'text-[#86EFAC]'}>
                     {liveScanResult
                       ? liveScanResult.hasPhysicalDamage
-                        ? 'PHYSICAL DAMAGE'
+                        ? `DAMAGE · ${liveScanResult.severity.toUpperCase()}`
                         : 'NO PHYSICAL DAMAGE'
                       : 'DETECTING...'}
                   </span>
@@ -870,6 +1405,27 @@ export function CustomerPanel({
                     </button>
                     <button
                       type="button"
+                      onClick={toggleVoiceMute}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#334155] cursor-pointer"
+                    >
+                      {voiceMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                      {voiceMuted ? 'Unmute AI' : 'Mute AI'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleMicCapture}
+                      disabled={voiceStatus !== 'connected'}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        micActive
+                          ? 'border-[#DC2626] bg-[#FEF2F2] text-[#B91C1C]'
+                          : 'border-[#CBD5E1] bg-white text-[#334155]'
+                      }`}
+                    >
+                      {micActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                      {micActive ? 'Stop Mic' : 'Speak to AI'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={stopCamera}
                       className="ml-auto text-xs text-[#64748B] hover:text-[#0F172A] cursor-pointer"
                     >
@@ -889,8 +1445,53 @@ export function CustomerPanel({
                 )}
               </div>
 
+              {cameraActive && !liveCamPhotoDataUrl && (
+                <div className="space-y-2 pt-2 border-t border-[#E2E8F0]">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleSendLivePrompt();
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={askInput}
+                      onChange={(e) => setAskInput(e.target.value)}
+                      placeholder="Ask Live AI about the item or damage (English / Hinglish)..."
+                      className="flex-1 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#0F172A] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!askInput.trim()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F172A] px-3 py-2 text-xs font-medium text-white hover:bg-[#1E293B] disabled:opacity-40 cursor-pointer"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Ask
+                    </button>
+                  </form>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      'Explain what you see and damage severity.',
+                      'Does this match my ordered product?',
+                      'Hindi me batao kitna damage hai.',
+                    ].map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => handleSendLivePrompt(prompt)}
+                        className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {cameraError && <p className="text-xs text-[#B91C1C]">{cameraError}</p>}
               {detectError && <p className="text-xs text-[#B91C1C]">{detectError}</p>}
+              {voiceError && <p className="text-xs text-[#B45309]">{voiceError}</p>}
             </div>
           </div>
         </div>
@@ -936,35 +1537,126 @@ export function CustomerPanel({
             </button>
           </div>
 
-          {/* Agent 1 Live Report */}
-          {(visionResult || liveScanResult) && (
-            <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-3">
+          {/* Agent 1 Live Report + Object Breakdown + Live Voice Transcript */}
+          {(visionResult || liveScanResult || transcript.length > 0) && (
+            <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-4">
               <div className="flex items-center justify-between border-b border-[#F1F5F9] pb-2.5">
-                <h2 className="text-sm font-semibold text-[#0F172A]">Agent 1 · Live Vision Report</h2>
-                <span className="text-xs font-mono text-[#64748B]">
-                  {visionResult ? 'Verified' : `${((liveScanResult?.latencyMs || 0) / 1000).toFixed(1)}s`}
+                <h2 className="text-sm font-semibold text-[#0F172A]">Agent 1 · Live AI Vision &amp; Voice</h2>
+                <span
+                  className={`text-[11px] font-medium ${
+                    voiceStatus === 'connected'
+                      ? 'text-[#15803D]'
+                      : voiceStatus === 'fallback_tts'
+                        ? 'text-[#B45309]'
+                        : 'text-[#64748B]'
+                  }`}
+                >
+                  {visionResult
+                    ? 'Verified Snapshot'
+                    : voiceStatus === 'connected'
+                      ? 'Live Voice Connected'
+                      : voiceStatus === 'connecting'
+                        ? 'Connecting Voice...'
+                        : voiceStatus === 'fallback_tts'
+                          ? 'TTS Voice Fallback'
+                          : `${((liveScanResult?.latencyMs || 0) / 1000).toFixed(1)}s scan`}
                 </span>
               </div>
-              {(() => {
-                const info = visionResult || liveScanResult!;
-                return (
-                  <div className="space-y-2 text-xs">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <span className="text-[#64748B]">Detected:</span>{' '}
-                        <span className="font-medium text-[#0F172A]">{info.detectedObject}</span>
+              {(visionResult || liveScanResult) &&
+                (() => {
+                  const info = visionResult || liveScanResult!;
+                  const boxes = visionResult?.detections || liveDetections;
+                  return (
+                    <div className="space-y-3 text-xs">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <span className="text-[#64748B] block">Primary Object</span>
+                          <span className="font-medium text-[#0F172A]">{info.detectedObject}</span>
+                        </div>
+                        <div>
+                          <span className="text-[#64748B] block">Order Match</span>
+                          <span className={info.matchesClaimedProduct ? 'text-[#15803D] font-medium' : 'text-[#B45309] font-medium'}>
+                            {info.matchesClaimedProduct ? 'Matches Order' : 'Possible Mismatch'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[#64748B] block">Damage Severity</span>
+                          <span className={info.hasPhysicalDamage ? 'text-[#B91C1C] font-medium capitalize' : 'text-[#15803D] font-medium'}>
+                            {info.hasPhysicalDamage ? `Yes · ${info.severity}` : 'None visible'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[#64748B] block">Location</span>
+                          <span className="font-medium text-[#0F172A]">{info.damageLocation || 'None visible'}</span>
+                        </div>
                       </div>
-                      <div>
-                        <span className="text-[#64748B]">Damage:</span>{' '}
-                        <span className={info.hasPhysicalDamage ? 'text-[#B91C1C] font-medium' : 'text-[#15803D] font-medium'}>
-                          {info.hasPhysicalDamage ? `Yes (${info.severity})` : 'None visible'}
-                        </span>
-                      </div>
+                      <p className="text-[#334155] leading-relaxed">{info.damageSummary}</p>
+
+                      {boxes.length > 0 && (
+                        <div className="border-t border-[#F1F5F9] pt-2.5 space-y-1.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                            Detected Items ({boxes.length})
+                          </p>
+                          <div className="space-y-1.5">
+                            {boxes.map((det, idx) => (
+                              <div
+                                key={`${det.label}-${idx}`}
+                                className="flex items-start justify-between gap-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] px-2.5 py-1.5"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`text-[10px] font-semibold uppercase ${
+                                        det.kind === 'damage'
+                                          ? 'text-[#B91C1C]'
+                                          : det.kind === 'product'
+                                            ? 'text-[#15803D]'
+                                            : 'text-[#B45309]'
+                                      }`}
+                                    >
+                                      {det.kind}
+                                    </span>
+                                    <span className="font-medium text-[#0F172A] truncate">{det.label}</span>
+                                  </div>
+                                  <p className="text-[11px] text-[#64748B]">{det.condition}</p>
+                                </div>
+                                <span className="font-mono text-[11px] text-[#475569] tabular-nums shrink-0">
+                                  {Math.round(det.confidence * 100)}%
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <p className="text-[#334155] leading-relaxed">{info.damageSummary}</p>
+                  );
+                })()}
+
+              {transcript.length > 0 && (
+                <div className="border-t border-[#F1F5F9] pt-3 space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                    Live Voice Transcript
+                  </p>
+                  <div className="max-h-44 overflow-y-auto space-y-2 pr-1">
+                    {transcript.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${
+                          entry.role === 'user'
+                            ? 'bg-[#0F172A] text-white ml-6'
+                            : 'bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A] mr-4'
+                        }`}
+                      >
+                        <span className={`block text-[10px] font-medium mb-0.5 ${entry.role === 'user' ? 'text-[#CBD5E1]' : 'text-[#64748B]'}`}>
+                          {entry.role === 'user' ? 'You' : 'Agent 1'}
+                        </span>
+                        {entry.text}
+                      </div>
+                    ))}
+                    <div ref={transcriptEndRef} />
                   </div>
-                );
-              })()}
+                </div>
+              )}
             </div>
           )}
 
@@ -1051,11 +1743,31 @@ export function CustomerPanel({
                   return (
                     <tr key={proof.id} className="hover:bg-[#F8FAFC]">
                       <td className="px-5 py-3">
-                        <img
-                          src={proof.photoDataUrl}
-                          alt={proof.productName}
-                          className="h-12 w-16 rounded-md object-cover border border-[#E2E8F0]"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <img
+                            src={proof.photoDataUrl}
+                            alt={`${proof.productName} photo 1`}
+                            className="h-12 w-14 rounded-md object-cover border border-[#E2E8F0]"
+                          />
+                          {proof.photo2DataUrl && (
+                            <img
+                              src={proof.photo2DataUrl}
+                              alt={`${proof.productName} photo 2`}
+                              className="h-12 w-14 rounded-md object-cover border border-[#E2E8F0]"
+                            />
+                          )}
+                          {proof.deliveryVideoUrl && (
+                            <a
+                              href={proof.deliveryVideoUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex h-12 px-2 items-center justify-center rounded-md border border-[#CBD5E1] bg-[#F8FAFC] text-[11px] font-medium text-[#0F172A] hover:bg-[#E2E8F0]"
+                              title="Watch delivery product video"
+                            >
+                              <Video className="h-4 w-4" />
+                            </a>
+                          )}
+                        </div>
                       </td>
                       <td className="px-5 py-3 font-mono text-xs tabular-nums">
                         <div className="text-[#0F172A] font-medium">{proof.orderId}</div>

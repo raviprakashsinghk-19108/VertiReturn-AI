@@ -1,12 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, ShieldAlert, ShieldCheck, XCircle, Clock } from 'lucide-react';
-import type { AuthAuditLog, AuthUser, Permission, UserRole } from '../types.ts';
+import { Bot, CheckCircle2, ShieldAlert, ShieldCheck, XCircle, Clock } from 'lucide-react';
+import type {
+  AdminAgentSettings,
+  AuthAuditLog,
+  AuthUser,
+  Permission,
+  UserRole,
+} from '../types.ts';
 import { formatDateTime } from '../utils/format.ts';
 
 interface AdminPanelProps {
   authToken: string;
   users: AuthUser[];
   auditLogs: AuthAuditLog[];
+  agentSettings?: AdminAgentSettings;
   onRefreshState: () => Promise<void>;
 }
 
@@ -34,6 +41,7 @@ export function AdminPanel({
   authToken,
   users,
   auditLogs,
+  agentSettings,
   onRefreshState,
 }: AdminPanelProps) {
   const manageableUsers = users.filter((u) => u.role !== 'admin');
@@ -44,6 +52,9 @@ export function AdminPanel({
   const [editAuthorized, setEditAuthorized] = useState<boolean>(true);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentFeedback, setAgentFeedback] = useState('');
+  const [agentError, setAgentError] = useState('');
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
 
@@ -151,6 +162,90 @@ export function AdminPanel({
     }
   };
 
+  const handleToggleAgent = async () => {
+    const nextValue = !(agentSettings?.autoApproveEnabled ?? true);
+    setAgentBusy(true);
+    setAgentError('');
+    setAgentFeedback('');
+    try {
+      const resp = await fetch('/api/admin/agent/settings', {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ autoApproveEnabled: nextValue }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not update AI Agent settings.');
+      await onRefreshState();
+      setAgentFeedback(
+        nextValue
+          ? 'AI Access Agent auto-approval enabled for new Customer, Seller, and Delivery sign-ups.'
+          : 'AI Access Agent paused. New registrations will wait for manual Admin verification.',
+      );
+    } catch (err) {
+      setAgentError(err instanceof Error ? err.message : 'Update failed.');
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const handleRunAgentAllPending = async () => {
+    setAgentBusy(true);
+    setAgentError('');
+    setAgentFeedback('');
+    try {
+      const resp = await fetch('/api/admin/agent/run-pending', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'AI Agent run failed.');
+      await onRefreshState();
+      setAgentFeedback(
+        data.processed === 0
+          ? 'No pending accounts to review right now.'
+          : `Processed ${data.processed} pending account(s): ${data.approvedCount} approved, ${data.flaggedCount} flagged for manual review.`,
+      );
+    } catch (err) {
+      setAgentError(err instanceof Error ? err.message : 'AI Agent run failed.');
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const handleRunAgentSingle = async () => {
+    if (!selectedUser) return;
+    setSaving(true);
+    setError('');
+    setFeedback('');
+    try {
+      const resp = await fetch(`/api/admin/users/${selectedUser.id}/ai-review`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'AI Agent review failed.');
+      await onRefreshState();
+      if (data.decision?.approved) {
+        setFeedback(
+          `AI Agent verified ${selectedUser.name} as ${selectedUser.role}: ${data.decision.reason}`,
+        );
+      } else {
+        setError(
+          `AI Agent flagged ${selectedUser.name} for manual review: ${data.decision?.reason || 'Incomplete or suspicious details.'}`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI Agent review failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const autoApproveEnabled = agentSettings?.autoApproveEnabled ?? true;
+
   const pendingCount = manageableUsers.filter((u) => u.verificationStatus === 'pending').length;
   const verifiedCount = manageableUsers.filter(
     (u) => u.verificationStatus === 'verified' && u.authorized,
@@ -179,8 +274,55 @@ export function AdminPanel({
           Verification &amp; Authorization Console
         </h1>
         <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-          Every new Customer, Seller, and Delivery Partner account stays locked after sign-up until you verify them and grant role permissions.
+          The Admin AI Access Agent automatically reviews new Customer, Seller, and Delivery Partner sign-ups and assigns role-scoped access. You can override or review any flagged account manually.
         </p>
+      </div>
+
+      {/* AI Access Agent Control Bar */}
+      <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Bot className="h-5 w-5 text-[#0F172A] mt-0.5 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-[#0F172A]">
+                AI Access Agent ({autoApproveEnabled ? 'Auto-Approve Active' : 'Manual Mode'})
+              </h2>
+              <p className="text-xs text-[#64748B] mt-0.5 max-w-2xl">
+                Grants Customer accounts customer access, Seller accounts seller access (+ store profile), and Delivery Partners delivery access. Incomplete or suspicious sign-ups stay pending for manual review. Never grants Admin access.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={agentBusy}
+              onClick={handleToggleAgent}
+              className={`rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer ${
+                autoApproveEnabled
+                  ? 'border-[#0F172A] bg-[#0F172A] text-white hover:bg-[#1E293B]'
+                  : 'border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F8FAFC]'
+              }`}
+            >
+              {autoApproveEnabled ? 'Disable Auto-Approve' : 'Enable Auto-Approve'}
+            </button>
+            <button
+              type="button"
+              disabled={agentBusy || pendingCount === 0}
+              onClick={handleRunAgentAllPending}
+              className="rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 cursor-pointer"
+            >
+              {agentBusy ? 'Running Agent...' : `Process All Pending (${pendingCount})`}
+            </button>
+          </div>
+        </div>
+
+        {agentError && (
+          <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] rounded-lg px-3 py-2">{agentError}</p>
+        )}
+        {agentFeedback && (
+          <p className="text-xs text-[#15803D] bg-[#F0FDF4] rounded-lg px-3 py-2">{agentFeedback}</p>
+        )}
       </div>
 
       {/* KPI Strip */}
@@ -365,6 +507,13 @@ export function AdminPanel({
                 </div>
 
                 <div className="space-y-3 border-t border-[#F1F5F9] pt-4">
+                  {selectedUser.verificationNote && (
+                    <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#334155]">
+                      <span className="font-medium text-[#0F172A]">Note: </span>
+                      {selectedUser.verificationNote}
+                    </div>
+                  )}
+
                   <input
                     type="text"
                     value={note}
@@ -383,6 +532,17 @@ export function AdminPanel({
                   <div className="flex flex-wrap gap-2">
                     {selectedUser.verificationStatus !== 'verified' ? (
                       <>
+                        {selectedUser.verificationStatus === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={handleRunAgentSingle}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F172A] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Bot className="h-3.5 w-3.5" />
+                            Run AI Agent
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={saving}

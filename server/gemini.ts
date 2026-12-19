@@ -502,3 +502,256 @@ Keep report crisp and factual.`,
     throw new Error(formatGeminiError(err));
   }
 }
+
+export interface AdminAccessAgentDecision {
+  approved: boolean;
+  assignedRole: 'customer' | 'seller' | 'delivery';
+  reason: string;
+  confidence: number;
+  riskFlags: string[];
+  modelUsed: string;
+}
+
+/**
+ * Admin AI Access Agent (gemini-3.5-flash-lite)
+ * Reviews newly registered Customer, Seller, and Delivery Partner accounts.
+ * Grants access strictly for the user's requested non-admin role (NEVER admin).
+ * Flags incomplete or suspicious accounts for manual admin review.
+ */
+export async function runAdminAccessAgent(params: {
+  role: 'customer' | 'seller' | 'delivery';
+  name: string;
+  email: string;
+  phoneNumber: string;
+  storeName?: string;
+  category?: string;
+  city?: string;
+}): Promise<AdminAccessAgentDecision> {
+  const safeRole = params.role;
+
+  // Deterministic pre-checks before calling the model
+  const digits = String(params.phoneNumber || '').replace(/\D/g, '');
+  const cleanName = String(params.name || '').trim();
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  const cleanStore = String(params.storeName || '').trim();
+
+  if (!cleanEmail.includes('@') || !cleanName || digits.length < 7) {
+    return {
+      approved: false,
+      assignedRole: safeRole,
+      reason: 'Missing valid full name, email address, or phone number. Left pending for manual review.',
+      confidence: 1,
+      riskFlags: ['incomplete_contact_details'],
+      modelUsed: 'rule-precheck',
+    };
+  }
+  if (safeRole === 'seller' && !cleanStore) {
+    return {
+      approved: false,
+      assignedRole: safeRole,
+      reason: 'Seller account is missing a store or business name. Left pending for manual review.',
+      confidence: 1,
+      riskFlags: ['missing_store_name'],
+      modelUsed: 'rule-precheck',
+    };
+  }
+
+  if (!isGeminiConfigured()) {
+    return {
+      approved: false,
+      assignedRole: safeRole,
+      reason: 'GEMINI_API_KEY is not configured. Left pending for manual Admin verification.',
+      confidence: 0,
+      riskFlags: ['ai_unavailable'],
+      modelUsed: 'unavailable',
+    };
+  }
+
+  const systemInstruction = `You are the VeriReturn Admin Access Agent.
+Your job is to review new account registrations for Customer, Seller, and Delivery Partner roles and decide whether to automatically verify and grant ONLY their requested role's standard permissions.
+Rules:
+- Approve (approved=true) normal, complete, non-abusive registrations (including everyday names, real-looking emails, phone numbers, store names, cities).
+- Flag (approved=false) ONLY if details look clearly abusive, spammy, keyboard-mash gibberish, fake/test placeholders like "asdf" or "hacked admin", or indicate a privilege escalation attempt (e.g., claiming to be Admin/superadmin in name or store name).
+- NEVER upgrade or change the user's role. Keep the decision concise (1 short sentence).`;
+
+  const promptText = `Review this new account registration:
+Requested Role: ${safeRole}
+Name: ${cleanName}
+Email: ${cleanEmail}
+Phone Digits Count: ${digits.length}
+Store Name: ${safeRole === 'seller' ? cleanStore : 'N/A'}
+Category: ${safeRole === 'seller' ? params.category || 'General Retail' : 'N/A'}
+City: ${safeRole === 'seller' ? params.city || 'N/A' : 'N/A'}`;
+
+  try {
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: VISION_MODEL,
+        system_instruction: systemInstruction,
+        input: promptText,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              approved: { type: 'boolean' },
+              reason: { type: 'string' },
+              confidence: { type: 'number' },
+              riskFlags: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['approved', 'reason', 'confidence', 'riskFlags'],
+          },
+        },
+      }),
+      12_000,
+      'Admin Access Agent',
+    );
+
+    const rawJson = interaction.output_text?.trim();
+    if (!rawJson) {
+      throw new Error('Admin Access Agent returned an empty response.');
+    }
+    const parsed = JSON.parse(rawJson);
+    return {
+      approved: Boolean(parsed.approved),
+      assignedRole: safeRole, // Strictly clamped to requested non-admin role
+      reason: String(parsed.reason || (parsed.approved ? 'Registration verified by AI Access Agent.' : 'Flagged for manual admin review.')).slice(0, 260),
+      confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0.7)),
+      riskFlags: Array.isArray(parsed.riskFlags)
+        ? parsed.riskFlags.map((f: unknown) => String(f).slice(0, 40)).slice(0, 5)
+        : [],
+      modelUsed: VISION_MODEL,
+    };
+  } catch (err) {
+    return {
+      approved: false,
+      assignedRole: safeRole,
+      reason: `AI Access Agent could not complete review (${formatGeminiError(err)}). Left pending for manual review.`,
+      confidence: 0,
+      riskFlags: ['ai_error'],
+      modelUsed: VISION_MODEL,
+    };
+  }
+}
+
+/**
+ * AI Delivery Verification Agent (gemini-3.5-flash-lite)
+ * Inspects the delivery partner's handover photo and marks the order
+ * DELIVERED_SUCCESSFULLY (or NEEDS_ATTENTION if photo looks blank/damaged/unrelated).
+ */
+export async function verifyDeliveryProofPhoto(params: {
+  photoDataUrl: string;
+  productName: string;
+  notes?: string;
+}): Promise<{
+  status: 'DELIVERED_SUCCESSFULLY' | 'NEEDS_ATTENTION';
+  verified: boolean;
+  detectedObject: string;
+  conditionSummary: string;
+  markedBy: 'AI Delivery Agent';
+  confidence: number;
+  modelUsed: string;
+  verifiedAt: string;
+}> {
+  const nowIso = new Date().toISOString();
+  if (!isGeminiConfigured()) {
+    return {
+      status: 'DELIVERED_SUCCESSFULLY',
+      verified: true,
+      detectedObject: params.productName,
+      conditionSummary: 'Delivery photo recorded (AI vision key not configured).',
+      markedBy: 'AI Delivery Agent',
+      confidence: 0.5,
+      modelUsed: 'fallback',
+      verifiedAt: nowIso,
+    };
+  }
+
+  try {
+    const { mimeType, base64 } = resolveImageToBase64(params.photoDataUrl);
+    const systemInstruction = `You are the VeriReturn AI Delivery Verification Agent.
+Inspect the delivery partner's doorstep handover photo for product "${params.productName}".
+Rules:
+- Mark status="DELIVERED_SUCCESSFULLY" (verified=true) if the photo clearly shows a real product, parcel, or box handover without obvious severe external damage.
+- Mark status="NEEDS_ATTENTION" (verified=false) if the photo is blank/black, unreadable, severely damaged/crushed, or clearly unrelated to a product/parcel delivery.
+Keep detectedObject and conditionSummary concise (1 short sentence max).`;
+
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: VISION_MODEL,
+        system_instruction: systemInstruction,
+        input: [
+          { type: 'image', mime_type: mimeType, data: base64 },
+          {
+            type: 'text',
+            text: `Verify delivery handover photo. Product: "${params.productName}". Delivery notes: "${params.notes || 'None'}".`,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              status: {
+                type: 'string',
+                enum: ['DELIVERED_SUCCESSFULLY', 'NEEDS_ATTENTION'],
+              },
+              detectedObject: { type: 'string' },
+              conditionSummary: { type: 'string' },
+              confidence: { type: 'number' },
+            },
+            required: ['status', 'detectedObject', 'conditionSummary', 'confidence'],
+          },
+        },
+      }),
+      15_000,
+      'AI Delivery Verification',
+    );
+
+    const rawJson = interaction.output_text?.trim();
+    if (!rawJson) {
+      throw new Error('Empty AI delivery verification response.');
+    }
+    const parsed = JSON.parse(rawJson);
+    const status =
+      parsed.status === 'NEEDS_ATTENTION' ? 'NEEDS_ATTENTION' : 'DELIVERED_SUCCESSFULLY';
+    return {
+      status,
+      verified: status === 'DELIVERED_SUCCESSFULLY',
+      detectedObject: String(parsed.detectedObject || params.productName).slice(0, 60),
+      conditionSummary: String(
+        parsed.conditionSummary ||
+          (status === 'DELIVERED_SUCCESSFULLY'
+            ? 'Delivery handover photo verified successfully.'
+            : 'Handover photo needs seller attention.'),
+      ).slice(0, 180),
+      markedBy: 'AI Delivery Agent',
+      confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0.75)),
+      modelUsed: VISION_MODEL,
+      verifiedAt: nowIso,
+    };
+  } catch (err) {
+    return {
+      status: 'NEEDS_ATTENTION',
+      verified: false,
+      detectedObject: params.productName,
+      conditionSummary: `AI check could not complete (${formatGeminiError(err)}). Proof saved for seller review.`,
+      markedBy: 'AI Delivery Agent',
+      confidence: 0,
+      modelUsed: VISION_MODEL,
+      verifiedAt: nowIso,
+    };
+  }
+}
+
+

@@ -11,6 +11,7 @@ import type {
   AgentCheckReport,
   BrokerSellerQuery,
   CustomerTriageResult,
+  DeliveryAiVerification,
   Permission,
   ReturnRequest,
   SellerReviewResult,
@@ -132,8 +133,12 @@ export const deliveryProofs = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     productName: text('product_name').notNull(),
     photoDataUrl: text('photo_data_url').notNull(),
+    photo2DataUrl: text('photo2_data_url'),
+    deliveryVideoId: text('delivery_video_id'),
+    deliveryVideoUrl: text('delivery_video_url'),
     deliveryAgentName: text('delivery_agent_name').notNull(),
     notes: text('notes').notNull().default(''),
+    aiDeliveryStatus: jsonb('ai_delivery_status').$type<DeliveryAiVerification>(),
     deliveredAt: timestamp('delivered_at', { withTimezone: true }).notNull(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   },
@@ -239,3 +244,10 @@ export const auditLogs = pgTable(
   },
   (table) => [index('idx_audit_created_at').on(table.createdAt)],
 );
+
+export const adminAgentSettings = pgTable('admin_agent_settings', {
+  id: text('id').primaryKey(), // 'default'
+  autoApproveEnabled: boolean('auto_approve_enabled').notNull().default(true),
+  updatedBy: text('updated_by').notNull().default('system'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});

@@ -212,6 +212,7 @@ export default function App() {
             authToken={token}
             users={state.adminUsers || []}
             auditLogs={state.auditLogs || []}
+            agentSettings={state.adminAgentSettings}
             onRefreshState={async () => {
               await refreshState(token);
             }}

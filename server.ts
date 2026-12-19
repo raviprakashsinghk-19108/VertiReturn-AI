@@ -37,6 +37,7 @@ import {
   findVerifiedSellerById,
   findVideoById,
   findVideoOwnedByUser,
+  getAdminAgentSettings,
   hasClaimedAdmin,
   listActiveSellersWithCounts,
   listAllReturnRequests,
@@ -56,6 +57,7 @@ import {
   removeDbSession,
   runAgentCheckLookupDb,
   sanitizeStoredUser,
+  updateAdminAgentSettings,
   updateReturnResolution,
   updateUserRecord,
   upsertFirebaseUser,
@@ -76,6 +78,8 @@ import {
   scanLiveFrame,
   analyzeCustomerFrame,
   runSellerComparisonReview,
+  runAdminAccessAgent,
+  verifyDeliveryProofPhoto,
   LIVE_MODEL,
   VISION_MODEL,
 } from './server/gemini.ts';
@@ -146,14 +150,16 @@ async function buildRoleState(user: StoredUserRecord) {
   const enrichProof = (p: DeliveryProof): DeliveryProof => ({
     ...p,
     sellerName: p.sellerName || sellerNameById.get(p.sellerId) || p.sellerId,
+    deliveryVideoUrl: p.deliveryVideoId ? buildVideoUrl(p.deliveryVideoId) : p.deliveryVideoUrl,
   });
 
   if (user.role === 'admin') {
     const canVerify = user.permissions.includes('users:verify');
-    const [allUsers, logs, returns] = await Promise.all([
+    const [allUsers, logs, returns, agentSettings] = await Promise.all([
       canVerify ? listAllUsers() : Promise.resolve([]),
       canVerify ? listAuditLogs(200) : Promise.resolve([]),
       user.permissions.includes('broker:view') ? listAllReturnRequests() : Promise.resolve([]),
+      canVerify ? getAdminAgentSettings() : Promise.resolve(undefined),
     ]);
     return {
       user: sanitizeStoredUser(user),
@@ -164,6 +170,7 @@ async function buildRoleState(user: StoredUserRecord) {
       expiryLogs: [],
       adminUsers: allUsers.map(sanitizeStoredUser),
       auditLogs: logs,
+      adminAgentSettings: agentSettings,
       serverTime: new Date().toISOString(),
       geminiConfigured: isGeminiConfigured(),
       liveModel: LIVE_MODEL,
@@ -238,6 +245,83 @@ function handleRouteError(res: Response, context: string, error: unknown) {
   res.status(500).json({ error: 'Database query failed. Please try again later.' });
 }
 
+/**
+ * Executes the Gemini Admin Access Agent on a pending non-admin user.
+ * Grants ONLY the user's requested role permissions (customer/seller/delivery).
+ * Never grants admin access and never re-approves rejected/suspended accounts.
+ */
+async function executeAdminAccessAgentForUser(
+  target: StoredUserRecord,
+  triggerActor: { id: string; email: string } = {
+    id: 'ai_access_agent',
+    email: 'ai-access-agent@verireturn.local',
+  },
+): Promise<{ user: StoredUserRecord; decision: Awaited<ReturnType<typeof runAdminAccessAgent>> }> {
+  if (
+    target.role === 'admin' ||
+    target.verificationStatus !== 'pending'
+  ) {
+    throw new Error('AI Access Agent can only evaluate pending Customer, Seller, or Delivery accounts.');
+  }
+
+  const decision = await runAdminAccessAgent({
+    role: target.role,
+    name: target.name,
+    email: target.email,
+    phoneNumber: target.phoneNumber,
+    storeName: target.storeName,
+    category: target.category,
+    city: target.city,
+  });
+
+  if (decision.approved) {
+    // Strictly clamp to the user's requested non-admin role and its exact default permissions
+    const rolePerms = [...DEFAULT_ROLE_PERMISSIONS[target.role]];
+    const now = new Date();
+    const updated =
+      (await updateUserRecord(target.id, {
+        verificationStatus: 'verified',
+        authorized: true,
+        permissions: rolePerms,
+        verifiedAt: now,
+        verifiedBy: `ai-access-agent (${decision.modelUsed})`,
+        verificationNote: `AI Access Agent approved (${Math.round(decision.confidence * 100)}%): ${decision.reason}`,
+      })) || target;
+
+    if (updated.role === 'seller') {
+      await ensureSellerProfileForUser(updated);
+    }
+
+    await addAuditLog({
+      targetUserId: updated.id,
+      targetEmail: updated.email,
+      actorUserId: triggerActor.id,
+      actorEmail: triggerActor.email,
+      action: 'ai_agent_verified',
+      details: `AI Agent granted ${updated.role} access (${rolePerms.length} permissions). Reason: ${decision.reason}`,
+    });
+
+    return { user: updated, decision };
+  }
+
+  const flaggedNote = `AI Access Agent flagged for manual review: ${decision.reason}`;
+  const updated =
+    (await updateUserRecord(target.id, {
+      verificationNote: flaggedNote,
+    })) || target;
+
+  await addAuditLog({
+    targetUserId: updated.id,
+    targetEmail: updated.email,
+    actorUserId: triggerActor.id,
+    actorEmail: triggerActor.email,
+    action: 'ai_agent_flagged',
+    details: `Flagged (${decision.riskFlags.join(', ') || 'review_needed'}): ${decision.reason}`,
+  });
+
+  return { user: updated, decision };
+}
+
 type Response = express.Response;
 
 async function bootstrapServer() {
@@ -294,7 +378,16 @@ async function bootstrapServer() {
         (!normalizePhone(user.phoneNumber) ||
           (user.role === 'seller' && !String(user.storeName || '').trim()));
 
-      const state = await buildRoleState(user);
+      let finalUser = user;
+      if (!needsProfile && finalUser.role !== 'admin' && finalUser.verificationStatus === 'pending') {
+        const settings = await getAdminAgentSettings();
+        if (settings.autoApproveEnabled) {
+          const evaluated = await executeAdminAccessAgentForUser(finalUser);
+          finalUser = evaluated.user;
+        }
+      }
+
+      const state = await buildRoleState(finalUser);
       res.json({ isNew, needsProfile, state });
     } catch (error) {
       handleRouteError(res, 'firebase-sync', error);
@@ -434,7 +527,15 @@ async function bootstrapServer() {
         category,
         city,
       });
-      res.status(201).json({ token, state: await buildRoleState(user) });
+
+      let finalUser = user;
+      const settings = await getAdminAgentSettings();
+      if (settings.autoApproveEnabled && finalUser.verificationStatus === 'pending') {
+        const evaluated = await executeAdminAccessAgentForUser(finalUser);
+        finalUser = evaluated.user;
+      }
+
+      res.status(201).json({ token, state: await buildRoleState(finalUser) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Registration failed.';
       if (msg.includes('Database query failed')) {
@@ -690,13 +791,122 @@ async function bootstrapServer() {
   );
 
   // ---------------------------------------------------------------------------
+  // ADMIN AI ACCESS AGENT ROUTES
+  // ---------------------------------------------------------------------------
+  app.patch(
+    '/api/admin/agent/settings',
+    requireAuth,
+    requireVerified,
+    requireAuthorize(['admin'], 'users:verify'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const { autoApproveEnabled } = req.body ?? {};
+        if (typeof autoApproveEnabled !== 'boolean') {
+          res.status(400).json({ error: 'autoApproveEnabled boolean is required.' });
+          return;
+        }
+        const updated = await updateAdminAgentSettings(autoApproveEnabled, req.authUser!.email);
+        res.json(updated);
+      } catch (error) {
+        handleRouteError(res, 'admin/agent/settings', error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/users/:id/ai-review',
+    requireAuth,
+    requireVerified,
+    requireAuthorize(['admin'], 'users:verify'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const target = await findUserById(String(req.params.id));
+        if (!target) {
+          res.status(404).json({ error: 'User not found.' });
+          return;
+        }
+        if (target.role === 'admin' || target.verificationStatus !== 'pending') {
+          res.status(400).json({
+            error: 'AI Access Agent only reviews pending Customer, Seller, or Delivery accounts.',
+          });
+          return;
+        }
+        const result = await executeAdminAccessAgentForUser(target, {
+          id: req.authUser!.id,
+          email: req.authUser!.email,
+        });
+        res.json({
+          user: sanitizeStoredUser(result.user),
+          decision: result.decision,
+        });
+      } catch (error) {
+        handleRouteError(res, 'admin/users/ai-review', error);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/agent/run-pending',
+    requireAuth,
+    requireVerified,
+    requireAuthorize(['admin'], 'users:verify'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const allUsers = await listAllUsers();
+        const pending = allUsers.filter(
+          (u) => u.role !== 'admin' && u.verificationStatus === 'pending',
+        );
+        const actor = { id: req.authUser!.id, email: req.authUser!.email };
+        const results: Array<{
+          userId: string;
+          email: string;
+          role: string;
+          approved: boolean;
+          reason: string;
+        }> = [];
+
+        for (const target of pending) {
+          const { decision } = await executeAdminAccessAgentForUser(target, actor);
+          results.push({
+            userId: target.id,
+            email: target.email,
+            role: target.role,
+            approved: decision.approved,
+            reason: decision.reason,
+          });
+        }
+
+        res.json({
+          processed: results.length,
+          approvedCount: results.filter((r) => r.approved).length,
+          flaggedCount: results.filter((r) => !r.approved).length,
+          results,
+        });
+      } catch (error) {
+        handleRouteError(res, 'admin/agent/run-pending', error);
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
   // AUTHENTICATED VIDEO UPLOAD & SIGNED MEDIA STREAMING
   // ---------------------------------------------------------------------------
   app.post(
     '/api/uploads/video',
     requireAuth,
     requireVerified,
-    requireAuthorize(['customer'], 'media:upload'),
+    (req: AuthedRequest, res, next) => {
+      const user = req.authUser;
+      const canCustomerUpload = user?.role === 'customer' && user.permissions.includes('media:upload');
+      const canDeliveryUpload = user?.role === 'delivery' && user.permissions.includes('delivery:upload');
+      if (!user || !user.authorized || (!canCustomerUpload && !canDeliveryUpload)) {
+        res.status(403).json({
+          error: 'Authorization required: customer (media:upload) or delivery partner (delivery:upload).',
+        });
+        return;
+      }
+      next();
+    },
     express.raw({
       type: ['video/mp4', 'video/webm', 'video/quicktime', 'application/octet-stream'],
       limit: '15mb',
@@ -879,6 +1089,8 @@ async function bootstrapServer() {
         sellerId,
         productName,
         photoDataUrl,
+        photo2DataUrl,
+        deliveryVideoId,
         notes,
       } = req.body ?? {};
 
@@ -889,6 +1101,8 @@ async function bootstrapServer() {
       const cleanEmail = normalizeEmail(email);
       const cleanProductName = String(productName || '').trim();
       const cleanPhoto = String(photoDataUrl || '').trim();
+      const cleanPhoto2 = String(photo2DataUrl || '').trim();
+      const cleanVideoId = String(deliveryVideoId || '').trim();
 
       if (
         !cleanOrderId ||
@@ -897,21 +1111,35 @@ async function bootstrapServer() {
         !normalizePhone(cleanPhone) ||
         !cleanEmail.includes('@') ||
         !cleanProductName ||
-        !cleanPhoto
+        !cleanPhoto ||
+        !cleanPhoto2 ||
+        !cleanVideoId
       ) {
         res.status(400).json({
           error:
-            'Order ID, Customer ID, Customer Name, Phone Number, Email ID, Product Name, and delivery photo are all required.',
+            'Order ID, Customer ID, Customer Name, Phone Number, Email ID, Product Name, 2 delivery photos, and 1 delivery video are all required.',
         });
         return;
       }
 
-      if (!/^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(cleanPhoto)) {
-        res.status(400).json({ error: 'Delivery proof photo must be a captured or uploaded JPG/PNG/WebP image.' });
+      if (
+        !/^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(cleanPhoto) ||
+        !/^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(cleanPhoto2)
+      ) {
+        res.status(400).json({ error: 'Both delivery proof photos must be captured or uploaded JPG/PNG/WebP images.' });
         return;
       }
 
       try {
+        const uploadedVideo = await findVideoOwnedByUser(cleanVideoId, user.id);
+        if (!uploadedVideo) {
+          res.status(400).json({
+            error: 'A valid delivery product video uploaded by your account is required.',
+          });
+          return;
+        }
+        const signedVideoUrl = buildVideoUrl(uploadedVideo.id);
+
         const seller = await findVerifiedSellerById(String(sellerId || ''));
         if (!seller) {
           res.status(400).json({ error: 'Please select a verified and authorized seller.' });
@@ -937,6 +1165,12 @@ async function bootstrapServer() {
           deliveredAt,
         });
 
+        const aiDeliveryStatus = await verifyDeliveryProofPhoto({
+          photoDataUrl: cleanPhoto,
+          productName: cleanProductName,
+          notes: String(notes || '').trim(),
+        });
+
         const proof = await createDeliveryProofRecord({
           id: `proof_${crypto.randomUUID().slice(0, 8)}`,
           orderId: cleanOrderId,
@@ -951,8 +1185,12 @@ async function bootstrapServer() {
           deliveryUserId: user.id,
           productName: cleanProductName,
           photoDataUrl: cleanPhoto,
+          photo2DataUrl: cleanPhoto2,
+          deliveryVideoId: uploadedVideo.id,
+          deliveryVideoUrl: signedVideoUrl,
           deliveryAgentName: user.name,
-          notes: String(notes || 'Doorstep delivery photo recorded upon handover.').trim(),
+          notes: String(notes || 'Doorstep delivery 2 photos & 1 video recorded upon handover.').trim(),
+          aiDeliveryStatus,
           deliveredAt,
           expiresAt,
         });
@@ -1409,6 +1647,8 @@ async function bootstrapServer() {
       return;
     }
 
+    const claimedProduct = (reqUrl.searchParams.get('claimedProduct') || '').trim().slice(0, 120);
+    const damageType = (reqUrl.searchParams.get('damageType') || '').trim().slice(0, 20);
     let sessionClosed = false;
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
 
@@ -1419,6 +1659,10 @@ async function bootstrapServer() {
     };
 
     try {
+      const inspectionContext = claimedProduct
+        ? `The customer claims to be returning: "${claimedProduct}"${damageType ? ` (reported as ${damageType} damage)` : ''}.`
+        : 'Inspect whatever product the customer shows on camera.';
+
       liveSession = await liveAi.live.connect({
         model: LIVE_MODEL,
         config: {
@@ -1428,8 +1672,12 @@ async function bootstrapServer() {
           speechConfig: {
             voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
           },
-          systemInstruction:
-            'You are Agent 1, a concise live camera product inspection assistant. Describe what object you see and state clearly in 1 short sentence whether visible physical damage exists.',
+          systemInstruction: `You are Agent 1, VeriReturn's live camera AI product inspection and voice assistant.
+${inspectionContext}
+When inspecting frames or responding to the customer:
+1. Clearly name every main object visible in the frame and state whether it matches the claimed ordered product.
+2. Describe any visible physical damage (crack, dent, scratch, broken part, liquid mark, torn box), its location, and estimate the severity (none, minor, moderate, or severe) and rough visible damage percentage. If no external physical damage is visible, say so clearly and note it may be an internal or software issue.
+3. Keep each spoken reply crisp (1 to 3 short sentences) and natural, matching the user's language (English, Hindi, or Hinglish). Never fabricate damage you cannot clearly see.`,
         },
         callbacks: {
           onopen: () => sendSafe({ type: 'ready', model: LIVE_MODEL }),
@@ -1470,12 +1718,12 @@ async function bootstrapServer() {
       if (sessionClosed || !liveSession) return;
       try {
         const msg = JSON.parse(raw.toString());
-        if (msg.type === 'video' && typeof msg.data === 'string') {
+        if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0 && msg.data.length < 400_000) {
           liveSession.sendRealtimeInput({ video: { data: msg.data, mimeType: 'image/jpeg' } });
-        } else if (msg.type === 'audio' && typeof msg.data === 'string') {
+        } else if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0 && msg.data.length < 150_000) {
           liveSession.sendRealtimeInput({ audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' } });
-        } else if (msg.type === 'prompt' && typeof msg.text === 'string') {
-          liveSession.sendRealtimeInput({ text: msg.text });
+        } else if (msg.type === 'prompt' && typeof msg.text === 'string' && msg.text.trim().length > 0) {
+          liveSession.sendRealtimeInput({ text: msg.text.trim().slice(0, 600) });
         }
       } catch {
         // Ignore malformed packets
