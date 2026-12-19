@@ -6,11 +6,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   ArrowRight,
-  Plus,
   ScanEye,
   Pause,
   Play,
-  X,
   Lock,
 } from 'lucide-react';
 import type {
@@ -38,7 +36,6 @@ interface CustomerPanelProps {
   deliveryProofs: DeliveryProof[];
   returnRequests: ReturnRequest[];
   geminiConfigured: boolean;
-  onOrderCreated: (order: CustomerOrder) => void;
   onReturnSubmitted: (req: ReturnRequest) => void;
   onJumpToBroker: () => void;
 }
@@ -134,21 +131,12 @@ export function CustomerPanel({
   deliveryProofs,
   returnRequests,
   geminiConfigured,
-  onOrderCreated,
   onReturnSubmitted,
   onJumpToBroker,
 }: CustomerPanelProps) {
-  const [selectedOrderId, setSelectedOrderId] = useState<string>(orders[0]?.id || '');
-  const [showListOrderForm, setShowListOrderForm] = useState(false);
+  // Customer MUST explicitly choose a product delivered by the delivery partner
+  const [selectedProofId, setSelectedProofId] = useState<string>('');
   const [nowMs, setNowMs] = useState(Date.now());
-
-  // List Order Form state (auto-filled with customer's PK phone/email)
-  const [newOrderId, setNewOrderId] = useState('');
-  const [newProductName, setNewProductName] = useState('');
-  const [newCategory, setNewCategory] = useState('Electronics');
-  const [newDetails, setNewDetails] = useState('');
-  const [orderFormError, setOrderFormError] = useState('');
-  const [orderFormLoading, setOrderFormLoading] = useState(false);
 
   // Step 2: Mandatory Damage Type (internal vs external)
   const [damageType, setDamageType] = useState<DamageType | ''>('');
@@ -170,7 +158,7 @@ export function CustomerPanel({
   const liveLoopTimerRef = useRef<number | null>(null);
   const scanInFlightRef = useRef<boolean>(false);
   const liveScanEnabledRef = useRef<boolean>(false);
-  const selectedOrderRef = useRef<CustomerOrder | null>(null);
+  const selectedProofRef = useRef<DeliveryProof | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState('');
@@ -193,14 +181,22 @@ export function CustomerPanel({
   const [submitError, setSubmitError] = useState('');
   const [lastSubmittedReturn, setLastSubmittedReturn] = useState<ReturnRequest | null>(null);
 
-  const selectedOrder = orders.find((o) => o.id === selectedOrderId) || orders[0] || null;
-  selectedOrderRef.current = selectedOrder;
+  const selectedProof = deliveryProofs.find((p) => p.id === selectedProofId) || null;
+  const selectedOrder = selectedProof
+    ? orders.find(
+        (o) =>
+          (selectedProof.billId && o.billId === selectedProof.billId) ||
+          o.orderId.toLowerCase() === selectedProof.orderId.toLowerCase(),
+      ) || null
+    : null;
+  selectedProofRef.current = selectedProof;
 
+  // Clear selection if that proof expired or was purged
   useEffect(() => {
-    if (!selectedOrderId && orders.length > 0) {
-      setSelectedOrderId(orders[0].id);
+    if (selectedProofId && !deliveryProofs.some((p) => p.id === selectedProofId)) {
+      setSelectedProofId('');
     }
-  }, [orders, selectedOrderId]);
+  }, [deliveryProofs, selectedProofId]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -248,7 +244,7 @@ export function CustomerPanel({
         headers: authHeaders,
         body: JSON.stringify({
           imageDataUrl: frame,
-          claimedProductName: selectedOrderRef.current?.productName || '',
+          claimedProductName: selectedProofRef.current?.productName || '',
         }),
       });
       const data = await resp.json();
@@ -406,40 +402,6 @@ export function CustomerPanel({
     setTriageResult(buildTriageFromVision(verifiedVision, damageType || 'external'));
   };
 
-  const handleListNewOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setOrderFormError('');
-    setOrderFormLoading(true);
-    try {
-      const resp = await fetch('/api/orders', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          orderId: newOrderId,
-          productName: newProductName,
-          productCategory: newCategory,
-          productDetails: newDetails,
-          phoneNumber: user.phoneNumber,
-          email: user.email,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Could not list order.');
-      }
-      onOrderCreated(data);
-      setSelectedOrderId(data.id);
-      setNewOrderId('');
-      setNewProductName('');
-      setNewDetails('');
-      setShowListOrderForm(false);
-    } catch (err) {
-      setOrderFormError(err instanceof Error ? err.message : 'Failed to list order.');
-    } finally {
-      setOrderFormLoading(false);
-    }
-  };
-
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -506,7 +468,7 @@ export function CustomerPanel({
   }, [damageType]);
 
   // Strict mandatory checklist gating submission
-  const hasOrder = Boolean(selectedOrder);
+  const hasOrder = Boolean(selectedProof);
   const hasDamageType = damageType === 'internal' || damageType === 'external';
   const hasImage = Boolean(uploadedImageDataUrl);
   const hasVideo = Boolean(uploadedVideoId);
@@ -516,25 +478,22 @@ export function CustomerPanel({
   const canOpenLiveTest = hasOrder && hasDamageType && hasImage && hasVideo;
 
   const handleSubmitReturn = async () => {
-    if (!canSubmitReturn || !selectedOrder || !visionResult || !triageResult) return;
+    if (!canSubmitReturn || !selectedProof || !visionResult || !triageResult) return;
 
     setSubmitting(true);
     setSubmitError('');
-    setSubmitStepLabel('Broker validating mandatory proof...');
+    setSubmitStepLabel('Validating delivered product & proof...');
     try {
       const stepTimer = window.setTimeout(
-        () => setSubmitStepLabel('Querying sellers & running comparison...'),
+        () => setSubmitStepLabel('Agent CHECK matching seller bill & reviewing...'),
         700,
       );
       const resp = await fetch('/api/agents/submit-return', {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
-          orderId: selectedOrder.orderId,
-          phoneNumber: selectedOrder.phoneNumber,
-          email: selectedOrder.email,
-          productName: selectedOrder.productName,
-          productCategory: selectedOrder.productCategory,
+          deliveryProofId: selectedProof.id,
+          productCategory: selectedOrder?.productCategory || 'General',
           claimedDamageType: damageType,
           customerNote,
           uploadedImageDataUrl,
@@ -553,7 +512,8 @@ export function CustomerPanel({
       }
       setLastSubmittedReturn(data);
       onReturnSubmitted(data);
-      // Reset return form for next claim
+      // Reset return form & require selecting a delivered product again
+      setSelectedProofId('');
       setDamageType('');
       setCustomerNote('');
       setUploadedImageDataUrl('');
@@ -578,150 +538,75 @@ export function CustomerPanel({
 
   return (
     <div className="panel-enter space-y-8">
-      <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between border-b border-[#E2E8F0] pb-6">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
-            Customer Return Portal
-          </h1>
-          <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-            Signed in as <span className="font-medium text-[#0F172A]">{user.name}</span> · Primary key{' '}
-            <span className="font-mono text-xs">{user.phoneNumber} / {user.email}</span>
-          </p>
-        </div>
-        <button
-          onClick={() => setShowListOrderForm((v) => !v)}
-          className="inline-flex items-center gap-2 self-start rounded-lg bg-[#0F172A] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E293B] cursor-pointer whitespace-nowrap"
-        >
-          {showListOrderForm ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-          {showListOrderForm ? 'Close Order Form' : 'List Received Order'}
-        </button>
+      <div className="border-b border-[#E2E8F0] pb-6">
+        <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
+          Customer Return Portal
+        </h1>
+        <p className="mt-1 text-sm text-[#475569] max-w-2xl">
+          Signed in as <span className="font-medium text-[#0F172A]">{user.name}</span> · Primary key{' '}
+          <span className="font-mono text-xs">{user.phoneNumber} / {user.email}</span>. You can only request a return after selecting a delivered product uploaded by your delivery partner.
+        </p>
       </div>
-
-      {/* List Received Order Form */}
-      {showListOrderForm && (
-        <form
-          onSubmit={handleListNewOrder}
-          className="rounded-xl border border-[#E2E8F0] bg-white p-6 space-y-4"
-        >
-          <div>
-            <h2 className="text-base font-semibold text-[#0F172A]">List Your Received Order</h2>
-            <p className="text-xs text-[#64748B] mt-0.5">
-              Automatically linked to your phone number ({user.phoneNumber}) and email ({user.email}).
-            </p>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-[#334155] mb-1.5">Order ID</label>
-              <input
-                type="text"
-                required
-                placeholder="ORD-1001"
-                value={newOrderId}
-                onChange={(e) => setNewOrderId(e.target.value)}
-                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-mono focus:border-[#0F172A] focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[#334155] mb-1.5">Product Name</label>
-              <input
-                type="text"
-                required
-                placeholder="Enter exact product name"
-                value={newProductName}
-                onChange={(e) => setNewProductName(e.target.value)}
-                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm focus:border-[#0F172A] focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[#334155] mb-1.5">Category</label>
-              <select
-                value={newCategory}
-                onChange={(e) => setNewCategory(e.target.value)}
-                className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm focus:border-[#0F172A] focus:outline-none"
-              >
-                <option value="Electronics">Electronics</option>
-                <option value="Smartphone">Smartphone</option>
-                <option value="Audio">Audio / Headphones</option>
-                <option value="Smartwatch">Smartwatch</option>
-                <option value="Keyboard">Keyboard / PC</option>
-                <option value="Fashion">Fashion / Apparel</option>
-                <option value="Home">Home & Appliances</option>
-              </select>
-            </div>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-[#334155] mb-1.5">Product Details</label>
-            <input
-              type="text"
-              placeholder="Color, variant, condition notes"
-              value={newDetails}
-              onChange={(e) => setNewDetails(e.target.value)}
-              className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm focus:border-[#0F172A] focus:outline-none"
-            />
-          </div>
-          {orderFormError && <p className="text-xs text-[#B91C1C]">{orderFormError}</p>}
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={orderFormLoading}
-              className="rounded-lg bg-[#0F172A] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E293B] disabled:opacity-50 cursor-pointer"
-            >
-              {orderFormLoading ? 'Saving...' : 'Save Order'}
-            </button>
-          </div>
-        </form>
-      )}
 
       {/* Main 4-Step Mandatory Return Workflow */}
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 items-start">
         <div className="lg:col-span-7 space-y-6">
-          {/* Step 1: Order */}
+          {/* Step 1: Select Delivered Product (strictly from delivery partner uploads) */}
           <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-[#0F172A]">01. Select Order</h2>
-              <span className={`text-xs font-medium ${hasOrder ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
-                {hasOrder ? 'Ready' : 'Required'}
+              <h2 className="text-sm font-semibold text-[#0F172A]">01. Select Delivered Product</h2>
+              <span className={`text-xs font-medium ${hasOrder ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                {hasOrder ? 'Selected' : 'Required'}
               </span>
             </div>
-            {orders.length === 0 ? (
-              <p className="text-xs text-[#64748B]">
-                No orders listed yet. Click <span className="font-medium text-[#0F172A]">List Received Order</span> above (or wait for your delivery partner to log your order).
-              </p>
+            {deliveryProofs.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-5 text-center space-y-1">
+                <p className="text-xs font-semibold text-[#0F172A]">No delivered products available yet</p>
+                <p className="text-xs text-[#64748B]">
+                  Return requests cannot be entered manually. Once your delivery partner delivers your order and uploads the handover photo, it will appear here to select.
+                </p>
+              </div>
             ) : (
-              <div className="divide-y divide-[#F1F5F9]">
-                {orders.map((order) => {
-                  const hasProof = deliveryProofs.some(
-                    (p) => p.orderId.toLowerCase() === order.orderId.toLowerCase(),
-                  );
+              <div className="space-y-2">
+                {deliveryProofs.map((proof) => {
+                  const active = selectedProofId === proof.id;
+                  const rem = formatTimeRemaining(proof.expiresAt, nowMs);
                   return (
                     <button
-                      key={order.id}
+                      key={proof.id}
                       type="button"
-                      onClick={() => setSelectedOrderId(order.id)}
-                      className={`w-full text-left px-3 py-2.5 rounded-lg flex items-center justify-between gap-3 cursor-pointer ${
-                        selectedOrder?.id === order.id ? 'bg-[#F1F5F9]' : 'hover:bg-[#F8FAFC]'
+                      onClick={() => {
+                        setSelectedProofId(proof.id);
+                        setSubmitError('');
+                      }}
+                      className={`w-full text-left p-3 rounded-lg border flex items-center gap-3 cursor-pointer transition-colors ${
+                        active
+                          ? 'border-[#0F172A] bg-[#F8FAFC]'
+                          : 'border-[#E2E8F0] hover:bg-[#F8FAFC]'
                       }`}
                     >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-medium text-[#0F172A] truncate">{order.productName}</p>
-                          {hasProof && (
-                            <span className="text-[11px] font-medium text-[#15803D]">
-                              Delivery photo attached
-                            </span>
-                          )}
-                          {!hasProof && order.listedBy === 'delivery' && (
-                            <span className="text-[11px] font-medium text-[#475569]">
-                              Added by delivery
-                            </span>
-                          )}
+                      <img
+                        src={proof.photoDataUrl}
+                        alt={proof.productName}
+                        className="h-12 w-16 rounded-md object-cover border border-[#E2E8F0] shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-sm font-medium text-[#0F172A] truncate">{proof.productName}</p>
+                          <span className={`text-[11px] font-mono tabular-nums ${rem.urgent ? 'text-[#B45309]' : 'text-[#15803D]'}`}>
+                            {rem.label} left
+                          </span>
                         </div>
                         <p className="text-xs font-mono text-[#64748B] mt-0.5 truncate">
-                          {order.orderId} · {order.customerName} · {order.phoneNumber} · {order.email}
+                          {proof.orderId}
+                          {proof.billId ? ` · ${proof.billId}` : ''} · {proof.sellerName || proof.sellerId}
+                        </p>
+                        <p className="text-[11px] text-[#64748B] truncate">
+                          {proof.customerName} · {proof.phoneNumber} · {proof.email}
                         </p>
                       </div>
-                      <span className="text-xs text-[#475569] shrink-0">
-                        {selectedOrder?.id === order.id ? 'Selected' : 'Select'}
+                      <span className={`text-xs font-medium shrink-0 ${active ? 'text-[#0F172A]' : 'text-[#64748B]'}`}>
+                        {active ? 'Selected' : 'Choose'}
                       </span>
                     </button>
                   );
@@ -731,19 +616,26 @@ export function CustomerPanel({
           </div>
 
           {/* Step 2: Internal vs External Damage Choice */}
-          <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-4">
+          <div className={`rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-4 transition-opacity ${!hasOrder ? 'opacity-60' : ''}`}>
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-[#0F172A]">02. Choose Damage Type</h2>
-              <span className={`text-xs font-medium ${hasDamageType ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
-                {hasDamageType ? `${damageType === 'internal' ? 'Internal' : 'External'} selected` : 'Required'}
+              <span className={`text-xs font-medium ${!hasOrder ? 'text-[#64748B]' : hasDamageType ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
+                {!hasOrder
+                  ? 'Select delivered product first'
+                  : hasDamageType
+                    ? `${damageType === 'internal' ? 'Internal' : 'External'} selected`
+                    : 'Required'}
               </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
                 type="button"
+                disabled={!hasOrder}
                 onClick={() => setDamageType('external')}
-                className={`text-left rounded-lg border p-4 transition-colors cursor-pointer ${
+                className={`text-left rounded-lg border p-4 transition-colors ${
+                  !hasOrder ? 'cursor-not-allowed' : 'cursor-pointer'
+                } ${
                   damageType === 'external'
                     ? 'border-[#0F172A] bg-[#F8FAFC]'
                     : 'border-[#E2E8F0] hover:bg-[#F8FAFC]'
@@ -756,8 +648,11 @@ export function CustomerPanel({
               </button>
               <button
                 type="button"
+                disabled={!hasOrder}
                 onClick={() => setDamageType('internal')}
-                className={`text-left rounded-lg border p-4 transition-colors cursor-pointer ${
+                className={`text-left rounded-lg border p-4 transition-colors ${
+                  !hasOrder ? 'cursor-not-allowed' : 'cursor-pointer'
+                } ${
                   damageType === 'internal'
                     ? 'border-[#0F172A] bg-[#F8FAFC]'
                     : 'border-[#E2E8F0] hover:bg-[#F8FAFC]'
@@ -772,21 +667,26 @@ export function CustomerPanel({
 
             <input
               type="text"
+              disabled={!hasOrder}
               value={customerNote}
               onChange={(e) => setCustomerNote(e.target.value)}
               placeholder="Describe the issue clearly (optional)"
-              className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs focus:border-[#0F172A] focus:outline-none"
+              className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs focus:border-[#0F172A] focus:outline-none disabled:cursor-not-allowed"
             />
           </div>
 
           {/* Step 3: Mandatory Image Upload + Mandatory Video Upload */}
-          <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-4">
+          <div className={`rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-4 transition-opacity ${!hasOrder ? 'opacity-60' : ''}`}>
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-[#0F172A]">
                 03. Upload Image & Video (Both Required)
               </h2>
-              <span className={`text-xs font-medium ${hasImage && hasVideo ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
-                {hasImage && hasVideo ? 'Both uploaded' : 'Required'}
+              <span className={`text-xs font-medium ${!hasOrder ? 'text-[#64748B]' : hasImage && hasVideo ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
+                {!hasOrder
+                  ? 'Select delivered product first'
+                  : hasImage && hasVideo
+                    ? 'Both uploaded'
+                    : 'Required'}
               </span>
             </div>
 
@@ -801,7 +701,13 @@ export function CustomerPanel({
                   <span className="block text-[11px] text-[#64748B] mt-0.5 truncate">
                     {uploadedImageName || 'JPG, PNG, or WebP'}
                   </span>
-                  <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleImageUpload}
+                    disabled={!hasOrder}
+                    className="hidden"
+                  />
                 </label>
                 {uploadedImageDataUrl && (
                   <img
@@ -814,7 +720,7 @@ export function CustomerPanel({
 
               {/* Video Upload */}
               <div className="space-y-2">
-                <label className="block rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-4 text-center hover:border-[#0F172A] cursor-pointer transition-colors">
+                <label className={`block rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-4 text-center transition-colors ${hasOrder ? 'hover:border-[#0F172A] cursor-pointer' : 'cursor-not-allowed'}`}>
                   <Video className="h-5 w-5 text-[#475569] mx-auto mb-1.5" />
                   <span className="block text-xs font-medium text-[#0F172A]">
                     {videoUploading
@@ -830,7 +736,7 @@ export function CustomerPanel({
                     type="file"
                     accept="video/mp4,video/webm,video/quicktime"
                     onChange={handleVideoUpload}
-                    disabled={videoUploading}
+                    disabled={!hasOrder || videoUploading}
                     className="hidden"
                   />
                 </label>
@@ -996,7 +902,7 @@ export function CustomerPanel({
             <h2 className="text-sm font-semibold text-[#0F172A]">Return Requirements</h2>
             <ul className="space-y-2.5 text-xs">
               {[
-                { ok: hasOrder, label: 'Order selected (with phone + email PK)' },
+                { ok: hasOrder, label: 'Delivered product selected (from delivery partner)' },
                 { ok: hasDamageType, label: `Damage type chosen (${damageType || 'internal / external'})` },
                 { ok: hasImage, label: 'Product image uploaded' },
                 { ok: hasVideo, label: 'Product video uploaded' },
@@ -1141,9 +1047,7 @@ export function CustomerPanel({
               <tbody className="divide-y divide-[#F1F5F9]">
                 {deliveryProofs.map((proof) => {
                   const rem = formatTimeRemaining(proof.expiresAt, nowMs);
-                  const matchedOrder = orders.find(
-                    (o) => o.orderId.toLowerCase() === proof.orderId.toLowerCase(),
-                  );
+                  const isSelected = selectedProofId === proof.id;
                   return (
                     <tr key={proof.id} className="hover:bg-[#F8FAFC]">
                       <td className="px-5 py-3">
@@ -1168,20 +1072,21 @@ export function CustomerPanel({
                         {rem.label}
                       </td>
                       <td className="px-5 py-3 text-right">
-                        {matchedOrder ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedOrderId(matchedOrder.id);
-                              window.scrollTo({ top: 0, behavior: 'smooth' });
-                            }}
-                            className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer whitespace-nowrap"
-                          >
-                            Select for Return
-                          </button>
-                        ) : (
-                          <span className="text-xs text-[#64748B]">Recorded</span>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedProofId(proof.id);
+                            setSubmitError('');
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className={`rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap ${
+                            isSelected
+                              ? 'bg-[#0F172A] text-white'
+                              : 'border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F1F5F9]'
+                          }`}
+                        >
+                          {isSelected ? 'Selected' : 'Select for Return'}
+                        </button>
                       </td>
                     </tr>
                   );

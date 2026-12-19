@@ -6,6 +6,7 @@ import { CustomerPanel } from './components/CustomerPanel.tsx';
 import { BrokerPanel } from './components/BrokerPanel.tsx';
 import { SellerPanel } from './components/SellerPanel.tsx';
 import { DeliveryPanel } from './components/DeliveryPanel.tsx';
+import { getFreshFirebaseIdToken, logOutFirebase } from './lib/firebase.ts';
 import type {
   AppBootstrapState,
   CustomerOrder,
@@ -16,11 +17,17 @@ import type {
 
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
+  const [authProvider, setAuthProvider] = useState<'firebase' | 'session' | null>(null);
   const [state, setState] = useState<AppBootstrapState | null>(null);
   const [view, setView] = useState<RoleView>('dashboard');
 
-  const handleAuthenticated = (newToken: string, initialState: AppBootstrapState) => {
+  const handleAuthenticated = (
+    newToken: string,
+    initialState: AppBootstrapState,
+    provider: 'firebase' | 'session',
+  ) => {
     setToken(newToken);
+    setAuthProvider(provider);
     setState(initialState);
     setView('dashboard');
   };
@@ -32,18 +39,34 @@ export default function App() {
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
     }
+    if (authProvider === 'firebase') {
+      await logOutFirebase().catch(() => {});
+    }
     setToken(null);
+    setAuthProvider(null);
     setState(null);
     setView('dashboard');
   };
 
   const refreshState = async (activeToken = token) => {
-    if (!activeToken) return;
+    let bearer = activeToken;
+    if (authProvider === 'firebase') {
+      const fresh = await getFreshFirebaseIdToken();
+      if (!fresh) {
+        await handleSignOut();
+        return;
+      }
+      bearer = fresh;
+      if (fresh !== token) {
+        setToken(fresh);
+      }
+    }
+    if (!bearer) return;
     const resp = await fetch('/api/state', {
-      headers: { Authorization: `Bearer ${activeToken}` },
+      headers: { Authorization: `Bearer ${bearer}` },
     });
     if (resp.status === 401) {
-      handleSignOut();
+      await handleSignOut();
       return;
     }
     if (resp.ok) {
@@ -66,7 +89,7 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [token, authProvider]);
 
   const handleOrderCreated = (order: CustomerOrder) => {
     setState((prev) => (prev ? { ...prev, orders: [order, ...prev.orders] } : prev));
@@ -201,7 +224,6 @@ export default function App() {
             deliveryProofs={state.deliveryProofs}
             returnRequests={state.returnRequests}
             geminiConfigured={state.geminiConfigured}
-            onOrderCreated={handleOrderCreated}
             onReturnSubmitted={handleReturnSubmitted}
             onJumpToBroker={() => {
               if (canViewBroker) setView('broker');
