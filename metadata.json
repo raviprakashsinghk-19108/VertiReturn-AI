@@ -1,0 +1,6 @@
+{
+  "name": "VeriReturn",
+  "description": "Live camera multi-agent returns platform connecting customers, delivery proof vaults with 7-day auto-expiry, a central seller-matching broker agent, and seller verification agents.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
